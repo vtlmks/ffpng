@@ -3,12 +3,12 @@
 ffpng is distributed as one file: **`ffpng.h`**. Download or copy that file into
 your project; no other file from this repository is needed.
 
-A from-scratch C PNG decoder for x86-64, built to beat `image-rs/image-png`, the
-Rust decoder behind the 2026 ["fastest PNG decoder in the world" post](https://blog.image-rs.org/2026/06/18/png-adoption.html). Over the
+ffpng is a from-scratch C PNG decoder for x86-64, optimized against
+`image-rs/image-png`, the Rust decoder behind the 2026 ["fastest PNG decoder in the world" post](https://blog.image-rs.org/2026/06/18/png-adoption.html). Over the
 whole QOI benchmark corpus it decodes about 1.12x faster than image-png by
-geometric mean, on a Ryzen 7950X, with both decoders compiled to the same AVX2
-instruction set (`x86-64-v3`), which is image-png's fastest build on Zen 4 (see
-below). It wins all 13 corpus categories; the closest are the densest-entropy
+geometric mean on a Ryzen 7950X. Both decoders use the same AVX2 instruction set
+(`x86-64-v3`), image-png's fastest build on Zen 4 (see below). ffpng is faster in
+all 13 corpus categories; the smallest ratios occur on the densest-entropy
 photographs, where decode is almost entirely serial literal work (see Numbers).
 
 Decode only, no encoder. Output is image-png's native `EXPAND | STRIP_16`: 8-bit
@@ -43,7 +43,7 @@ implementation:
 
 ## How it works
 
-**Inflate** is most of the work and is where the speed is won or lost. A 64-bit
+**Inflate** accounts for most of the decode time. A 64-bit
 refill bit reader feeds a two-level Huffman scheme: a 9-bit direct table for
 short codes with a canonical maxcode fallback for the rare long ones. For images
 whose raw (filtered) size clears 4 KB it also builds a 12-bit *combined* table
@@ -56,8 +56,9 @@ literals are emitted before one refill. This structure is modeled on
 `fdeflate`, image-png's inflate backend. Each entry keeps its code length in the
 low byte so the packed entry feeds `shrx` directly. On large streams whose
 raw-to-compressed ratio is below 2.5, the fourth speculative lookup is delayed
-until the first three entries have proved to be literals. That shortens its live
-range on dense data without selecting by image category, dimensions, or name.
+until the first three entries have proved to be literals. Delaying the lookup
+shortens its live range on dense data without selecting by image category,
+dimensions, or name.
 
 The combined table is built by incremental doubling: each symbol is placed once
 at its codeword, adjacent literal pairs are fused, and the table is doubled with
@@ -73,10 +74,10 @@ every symbol. The match copy selects 32-byte AVX2, 16-byte SSE, 8-byte overlap
 propagation, or `memset` according to distance; padding makes its unconditional
 tail stores safe.
 
-The 4 KB cutoff is measured rather than assumed. On the Ryzen 9950X3D, lowering
-it from 64 KB improved the full corpus by 3.6% and `textures_pk` by 6.9%. The
-combined table lost 2.2% on the exact 2-to-4 KB crossover set, so smaller
-streams retain the 9-bit path.
+The 4 KB cutoff comes from measurements on the Ryzen 9950X3D. Lowering it from
+64 KB improved the full corpus by 3.6% and `textures_pk` by 6.9%. The combined
+table lost 2.2% on the exact 2-to-4 KB crossover set, so smaller streams retain
+the 9-bit path.
 
 **CRC-32** folds four independent XMM accumulators over 64-byte groups with
 `PCLMULQDQ` (the reflected algorithm), collapses them to one, and finishes the
@@ -93,10 +94,10 @@ soon as it falls a full 32 KB window behind the inflate write frontier (so it
 can no longer be back-referenced), while it is still hot in cache, instead of a
 second cold pass over the raw buffer.
 
-The per-category spread tracks how match-heavy the data is. Match-heavy data
-(textures, screenshots, icons) exercises the match loop; dense-literal
-photographs are limited by the serial literal cascade. ffpng is ahead of
-image-png in both regimes, but by only about 3% on the two densest photo sets.
+Match-heavy data (textures, screenshots, icons) exercises the match loop;
+dense-literal photographs are limited by the serial literal cascade. ffpng is
+ahead of image-png in both regimes, but by only about 3% on the two densest photo
+sets.
 
 ## Build the benchmark suite
 
@@ -120,18 +121,17 @@ and inlines the match path less aggressively than gcc.
 
 `build.sh` builds the image-png shim staticlib with cargo (a no-op when nothing
 changed), compiles `ldpng.o` and `bench.o`, and links `./bench`. The
-competitor is the genuine, unmodified `image-rs/image-png` repository, vendored
-as a git submodule at `ext/image-png` pinned to the exact commit benchmarked
+competitor is the unmodified `image-rs/image-png` repository, vendored as a git
+submodule at `ext/image-png` and pinned to the exact commit benchmarked
 (`4ab5484`, v0.18.1). It is built with `--features=unstable` and
 `target-cpu=x86-64-v3`, the same AVX2 instruction set as ffpng and image-png's
 fastest configuration on Zen 4 (`target-cpu=native` emits AVX-512, which
-measured ~9% slower; see below). So the comparison is against image-png at its
-best, on equal instruction set, not a hobbled build.
+measured ~9% slower; see below).
 
 ## AVX2, not AVX-512
 
-Both decoders are benchmarked as pure AVX2, and that is deliberate: on Zen 4,
-AVX-512 is a net loss for this workload. Compiled `target-cpu=native`, image-png
+Both decoders are benchmarked as pure AVX2 because AVX-512 is slower for this
+workload on Zen 4. Compiled `target-cpu=native`, image-png
 emits hundreds of AVX-512 instructions, including the upper `zmm16`-`zmm31`
 registers that exist only in AVX-512; compiled `target-cpu=x86-64-v3` it emits
 none, and so does ffpng:
@@ -144,15 +144,12 @@ objdump -d bench.o                                     | grep -c '%zmm'   # 0
 ```
 
 The AVX-512 build of image-png runs about 9% slower on this corpus than its
-x86-64-v3 build, measured with ffpng held fixed across the two runs as a drift
-anchor (the same ffpng binary, decoding to the byte, anchors out clock and
-thermal drift between them). Zen 4 double-pumps 512-bit operations, and a PNG
-decoder is scalar bit-twiddling in the inflate hot loop plus short-vector
-unfiltering, neither of which gains from the extra width. So image-png is
-benchmarked at its faster x86-64-v3 build, not the slower native one, and ffpng
-is x86-64-v3 for the same reason. The payoff is portability with nothing left on
-the table: one binary runs at full speed on every AVX2 CPU (Intel since 2013,
-AMD since 2017), and the AVX-512 path it skips would only have been slower here.
+x86-64-v3 build. The same ffpng binary served as a drift anchor across both runs
+and produced byte-identical output. Zen 4 double-pumps 512-bit operations; the
+inflate hot loop uses scalar bit operations and unfiltering uses short vectors,
+so neither gains from the extra width. Both decoders therefore use x86-64-v3.
+The resulting binaries run on AVX2 CPUs from Intel since 2013 and AMD since
+2017.
 
 ## Benchmark
 
@@ -184,56 +181,44 @@ only paths containing `SUBSTR`, `--limit N` caps the corpus to the first `N`
 images, and `--min-time-ms` / `--min-iters` / `--max-iters` tune the per-image
 timing budget.
 
-Timing is decode only, the geometric mean of per-image megapixels/second over
-many iterations per image; per-decode allocation is inside the timed region
-because it is a real cost. The per-image *ratio* against image-png is the
-portable, machine-independent comparison, since both decoders are timed
-microseconds apart on the same image; absolute MP/s vary with CPU and boost or
-thermal state.
+Timing covers decode only and reports the geometric mean of per-image
+megapixels/second over many iterations per image. The timed region includes
+per-decode allocation. The more stable comparison is the per-image
+*ratio* against image-png: both decoders are timed microseconds apart on the same
+image, while absolute MP/s varies with CPU, boost, and thermal state.
 
 The published table uses the command above without timing overrides: 50 ms per
 image, at least 5 iterations and at most 2000 iterations, for all six decoders.
 
 ## Measurement
 
-Small changes are hard to measure because run-to-run noise (clock drift, thermal,
-code-layout shifts) is often larger than the effect, so a real 1% gain can look
-like noise or even a regression. Within-run comparisons make sub-percent changes legible
-here.
+Run-to-run variation from clock drift, thermal state, and code-layout shifts can
+exceed 1%. The benchmark uses within-run ratios to measure
+sub-percent changes.
 
-**A drift anchor.** Absolute throughput wanders a few
-percent between runs, so comparing one decoder's MP/s before and after a change
-is unreliable. The fix is to never compare across runs. Both things under
-comparison are timed in the same run, microseconds apart on the same image, and
-only their per-image ratio is reported. Clock and thermal are time-varying global
-state: in the microseconds between timing the two decoders they affect whichever
-is running, and over many iterations both see the same distribution, so they
-cancel in the ratio. Code layout does not cancel, being fixed per binary and not
-shared, so each decoder's alignment and branch-aliasing land in the ratio rather
-than washing out. The harness does this for ffpng against image-png; the same
-trick A/Bs two versions of one decoder (register both, alternate per image, take
-the ratio), with the caveat that a layout shift between the two versions is then
-part of the measured delta, not noise the anchor removes. The anchor is strong
-enough
-that the comparison does not even need a fixed clock: the overall ratio comes out
-to three digits with CPU boost on and off, though the absolute numbers move about
-20% between them. Disabling boost helps steady
-the absolute MP/s and tighten the median; the ratio is what makes a change
-legible, down to ~0.1% of the corpus geomean during development.
+**Drift anchor.** Absolute throughput varies by a few percent between runs. Both implementations are therefore timed in the same run,
+microseconds apart on each image, and compared by their per-image ratio. Clock
+and thermal variation affects both implementations over many iterations and
+cancels in the ratio. Code layout is fixed per binary and does not
+cancel; alignment and branch aliasing remain part of the measured ratio. The
+harness applies this method to ffpng and image-png. To A/B two versions of one
+decoder, the harness registers both, alternates them per image, and computes the
+ratio. Layout differences between the versions remain part of the measured
+delta. The overall ratio agrees to three digits with CPU boost on and off,
+although absolute throughput differs by about 20%. Disabling boost stabilizes absolute MP/s and tightens the median. During development, the
+corpus geomean resolves changes of about 0.1%.
 
 **Median and minimum.** Each image is decoded for a fixed time budget over many
-iterations; the harness keeps the median, which is robust to the occasional
-outlier, and the minimum. External noise can only add time, never remove it, so
-the minimum is the closest estimate of the true cost; the median is the reported
-figure.
+iterations. The harness records the median and minimum and reports the median.
+The median is insensitive to occasional high outliers. The minimum estimates
+execution time without external interference, which can only add elapsed time.
 
-**Wall-clock, not instruction counts.** The bottleneck here is a latency-bound
-recurrence: each Huffman table load's address depends on the previous load's
-result (see The limit). Instruction-count tools, and even cachegrind-style models
-that do count cache hits and misses, do not model out-of-order execution: they
-score the recurrence's L1-hit loads as cheap and overlappable and miss that each
-is serialized at load-use latency behind the previous one. That is why their
-estimated-cycle deltas drift away from real runtime. Wall-clock time, read through the ratio, measures what actually moves.
+**Wall-clock timing.** The benchmark uses wall-clock time and compares
+implementations by their within-run ratio. The Huffman lookups form a dependency chain:
+each table load depends on the result of the previous load, so they serialize at
+L1 load-use latency (see The limit). Instruction-count and cachegrind-style
+estimates do not model this dependency chain correctly, so their cycle estimates
+do not track measured runtime.
 
 ## Numbers
 
@@ -244,10 +229,8 @@ v0.18.1 `--features=unstable` at `target-cpu=x86-64-v3`, 2848 images. Both
 decoders are pure AVX2. Sorted worst-first. `ffpng` and `image-png` are geomean
 megapixels/second; `ratio` is `ffpng / image-png`.
 
-The per-image ratio is independent of clock: an earlier boost-on/boost-off pair
-gave the same overall ratio to three digits, since the two decoders are timed
-microseconds apart on the same image and scale together. Only the fixed-clock
-numbers are shown.
+An earlier boost-on/boost-off pair produced the same overall ratio to three
+digits. Only the fixed-clock numbers are shown.
 
 | category        | ffpng | image-png | ratio |    N |
 |-----------------|------:|----------:|------:|-----:|
@@ -266,20 +249,19 @@ numbers are shown.
 | screenshot_web  | 681.3 |     434.2 | 1.569 |   14 |
 | **overall**     | **356.3** | **319.5** | **1.115** | 2848 |
 
-The honest read: ffpng wins every category, but `photo_tecnick` and
-`photo_wikipedia` are only about 3% ahead. They are the densest-literal sets in
-the corpus (tecnick is 1200x1200 RGB, only about 1.8x compressible), so decode is
-almost entirely the serial Huffman literal chain. The two highest-weight
-categories, `textures_pk` (35% of the corpus) and `screenshot_game` (22%), win by
-11.5% and 13.7%.
+ffpng is faster in every category, but only by about 3% on `photo_tecnick` and
+`photo_wikipedia`. They are the densest-literal sets in the corpus (tecnick is
+1200x1200 RGB, only about 1.8x compressible), so decode is almost entirely the
+serial Huffman literal chain. The ratios for the two highest-weight categories,
+`textures_pk` (35% of the corpus) and `screenshot_game` (22%), are 11.5% and
+13.7% above image-png.
 
-The dense-stream schedule was also checked after selection on an independently
-generated eight-image holdout: random RGB, grayscale, and RGBA noise, plasma,
-gradient, checkerboard, and radial-gradient PNGs with unseen dimensions. At the
-same 50 ms budget it improved the holdout geomean by 3.2% and 3.8% in the two
-decoder orders. Every dense/random image improved by 3.7% to 9.2%. The repeated
-tradeoff was a 0.5% to 0.7% loss on the highly compressible checkerboard, where
-ffpng remained 31% ahead of image-png. The holdout is a generalization check,
+An independently generated eight-image holdout created after schedule selection
+covered random RGB, grayscale, and RGBA noise, plasma, gradient, checkerboard,
+and radial-gradient PNGs with unseen dimensions. At the same 50 ms budget, the
+holdout geomean improved by 3.2% and 3.8% in the two decoder orders. Every
+dense/random image improved by 3.7% to 9.2%. The highly compressible checkerboard
+regressed by 0.5% to 0.7%, with ffpng still 31% ahead of image-png. The holdout is
 not part of the published QOI aggregate.
 
 ### Ryzen 9950X3D follow-up
@@ -305,24 +287,24 @@ image-png v0.18.1 at `target-cpu=x86-64-v3`, and the same 2848-image corpus. The
 | screenshot_web  | 726.4 |     412.7 | 1.760 |   14 |
 | **overall**     | **333.2** | **301.3** | **1.106** | 2848 |
 
-The exact implementation from the published Zen 4 run initially produced only
-a 1.0298 overall ratio on this processor. That was retained as unresolved
-regression data rather than presented as a replacement result. Immediately
-before the shifted-window change, the current implementation measured 323.9
-MP/s in the same selected run; shifted windows measured 333.2 MP/s, a paired
-2.88% gain. Both decoder orders in separate full-corpus runs improved, and every
-category improved against that pre-change implementation.
+The exact implementation from the published Zen 4 run initially produced a
+1.0298 overall ratio on this processor. I kept the result as regression data
+rather than replacing the Zen 4 numbers. Immediately before the
+shifted-window change, the current implementation measured 323.9 MP/s in the
+same selected run; shifted windows measured 333.2 MP/s, a paired 2.88% gain.
+Both decoder orders in separate full-corpus runs improved, and every category
+improved against that pre-change implementation.
 
-Lowering the combined-table threshold from 64 KB to its measured 4 KB
-crossover subsequently improved the current implementation from 332.2 to 344.1
+Lowering the combined-table threshold from 64 KB to its measured 4 KB crossover
+improved the current implementation from 332.2 to 344.1
 MP/s and from 332.0 to 344.1 MP/s in a 10 ms full-corpus A/B/B/A sequence. The
 Huffman-builder changes then improved the committed 4 KB implementation from
 344.318 to 350.032 MP/s in a controlled 10 ms full-corpus comparison, a 1.659%
 gain. All 13 categories improved; `textures_pk` gained 2.44%, and the exact
 4-to-32 KB set gained 3.59% in paired 20 ms runs.
 
-Maintaining incrementally reversed canonical codes subsequently improved the
-62-file sub-4 KB set from 84.4% to 86.9% of the `ldpng` implementation bound in
+Maintaining incrementally reversed canonical codes improved the 62-file sub-4
+KB set from 84.4% to 86.9% of the `ldpng` implementation bound in
 a production-order 10 ms A/B/B/A comparison, a 2.962% paired-ratio gain. The
 final geomeans were 409.5 versus 471.2 MP/s. A zero-loss cycles profile put
 `huff_build` at 13.29%, down from 14.12%. Sorting and doubling the direct tables
@@ -359,19 +341,17 @@ Carrying shifted windows removes cumulative-count work from that chain, and
 delaying the fourth lookup reduces live-range pressure, but neither removes the
 load-use dependency. In the current boost-disabled Ryzen 9950X3D run, ffpng
 reaches 245.4 MP/s on `photo_tecnick`, 104.8% of image-png's measured 234.3
-MP/s, but that competitor ratio is not a hardware roofline. No port-pressure or
-load-latency roofline has been established, so further gains in this loop
-remain possible.
+MP/s, but that competitor ratio is not a hardware roofline. I have not
+established a port-pressure or load-latency roofline, so this does not show that
+the loop is at its hardware limit.
 
-Small match-heavy data has separately measured headroom. In a controlled 10 ms
-comparison on the same boost-disabled Ryzen 9950X3D, the same front end using
-libdeflate inflate reached 506.6 MP/s on `textures_pk` against ffpng's 504.6,
-putting ffpng at 99.6% of that measured implementation bound. ffpng is 2.9%
-ahead on the 4-to-32 KB set. The remaining shortfall is concentrated in the 62
-files below 4 KB that retain the small-stream path: 409.5 MP/s against 471.2,
-or 86.9% of the implementation bound. The competitor is still not a hardware
-roofline, so the limiting fractions are relative to that implementation rather
-than the machine.
+For small match-heavy data, a controlled 10 ms comparison on the same
+boost-disabled Ryzen 9950X3D measured the same front end with libdeflate inflate
+at 506.6 MP/s on `textures_pk`, against ffpng's 504.6. ffpng reaches 99.6% of
+that measured implementation bound and is 2.9% ahead on the 4-to-32 KB set. The
+remaining shortfall is concentrated in the 62 files below 4 KB that retain the
+small-stream path: 409.5 MP/s against 471.2, or 86.9% of the implementation
+bound. libdeflate provides an implementation bound, not a hardware roofline.
 
 ## Layout
 
@@ -381,7 +361,7 @@ ldpng.c             reference decoder: libdeflate's inflate, ffpng's front end
 bench.c             benchmark driver: registers decoders, times, checks output
 build.sh            builds the shim, then ldpng.o + bench
 analyze.py          per-category ratios from a bench CSV
-ext/image-png/      genuine image-rs/image-png, git submodule pinned at 4ab5484
+ext/image-png/      image-rs/image-png source, git submodule pinned at 4ab5484
 ext/shim/           Rust staticlib wrapping image-png for the C benchmark
 ext/stb_image.h     stb_image, third-party (another decoder the bench times)
 images/             the corpus (not vendored; see below)
@@ -391,9 +371,9 @@ images/             the corpus (not vendored; see below)
 
 The benchmark images are the QOI benchmark suite, the same set image-png's post
 measured: photographs, textures, screenshots, icons, and assorted PNGs across 13
-categories. They are third-party and are not vendored here. The tarball already
-stores its files as `images/<category>/*.png`, so from the repository root it
-unpacks straight into place, no rearranging:
+categories. They are third-party and are not vendored here. The tarball stores
+its files as `images/<category>/*.png` and unpacks into place from the repository
+root:
 
 ```sh
 curl -O https://qoiformat.org/benchmark/qoi_benchmark_suite.tar   # ~1.1 GB
@@ -402,6 +382,6 @@ tar xf qoi_benchmark_suite.tar                                    # creates imag
 python3 analyze.py /tmp/r.csv
 ```
 
-`./bench images` recurses one level into the category directories, which is
-exactly the layout the tarball produces. Confirm the suite's licensing before
-redistributing it; that is why it is kept out of this repository.
+`./bench images` recurses one level into the category directories, matching the
+tarball layout. The suite is kept out of this repository; confirm its licensing
+before redistributing it.
