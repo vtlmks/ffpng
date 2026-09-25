@@ -6,10 +6,11 @@ your project; no other file from this repository is needed.
 ffpng is a from-scratch C PNG decoder for x86-64, optimized against
 `image-rs/image-png`, the Rust decoder behind the 2026 ["fastest PNG decoder in the world" post](https://blog.image-rs.org/2026/06/18/png-adoption.html). Over the
 whole QOI benchmark corpus it decodes about 1.12x faster than image-png by
-geometric mean on a Ryzen 7950X. Both decoders use the same AVX2 instruction set
-(`x86-64-v3`), image-png's fastest build on Zen 4 (see below). ffpng is faster in
-all 13 corpus categories; the smallest ratios occur on the densest-entropy
-photographs, where decode is almost entirely serial literal work (see Numbers).
+geometric mean on a Ryzen 7950X and 1.20x faster on a Ryzen 9950X3D. Both
+decoders use the same AVX2 instruction set (`x86-64-v3`), image-png's fastest
+build on Zen 4 (see below). ffpng is faster in all 13 corpus categories; the
+smallest ratios occur on the densest-entropy photographs, where decode is
+almost entirely serial literal work (see Numbers).
 
 Decode only, no encoder. Output is image-png's native `EXPAND | STRIP_16`: 8-bit
 samples, channels native to the color type, for every PNG color type and bit
@@ -43,22 +44,22 @@ implementation:
 
 ## How it works
 
-**Inflate** accounts for most of the decode time. A 64-bit
-refill bit reader feeds a two-level Huffman scheme: a 9-bit direct table for
-short codes with a canonical maxcode fallback for the rare long ones. For images
-whose raw (filtered) size clears 4 KB it also builds a 12-bit *combined* table
-whose every entry resolves in a single load to one or two literals, a match
-length base, or end-of-block. The literal path runs a four-deep speculative
-cascade: each lookup indexes an already-shifted window and produces the shift
-count for the next window, so the serial recurrence is one `shrx` and one L1
-load per entry without cumulative-count extraction or addition. Up to three
-literals are emitted before one refill. This structure is modeled on
-`fdeflate`, image-png's inflate backend. Each entry keeps its code length in the
-low byte so the packed entry feeds `shrx` directly. On large streams whose
-raw-to-compressed ratio is below 2.5, the fourth speculative lookup is delayed
-until the first three entries have proved to be literals. Delaying the lookup
-shortens its live range on dense data without selecting by image category,
-dimensions, or name.
+**Inflate** accounts for most of the decode time. A 64-bit refill bit reader
+feeds two size-specialized Huffman paths. Raw streams below 4 KB use compact
+8-bit direct tables with a packed canonical fallback, a 128-entry code-length
+table, arithmetic fixed-code decoding, and direct stored-block copying. Larger
+streams build a 12-bit *combined* table whose every entry resolves in a single
+load to one or two literals, a match length base, or end-of-block. The literal
+path runs a four-deep speculative cascade: each lookup indexes an
+already-shifted window and produces the shift count for the next window, so the
+serial recurrence is one `shrx` and one L1 load per entry without
+cumulative-count extraction or addition. Up to three literals are emitted
+before one refill. This structure is modeled on `fdeflate`, image-png's inflate
+backend. Each entry keeps its code length in the low byte so the packed entry
+feeds `shrx` directly. On large streams whose raw-to-compressed ratio is below
+2.5, the fourth speculative lookup is delayed until the first three entries
+have proved to be literals. Delaying the lookup shortens its live range on dense
+data without selecting by image category, dimensions, or name.
 
 The combined table is built by incremental doubling: each symbol is placed once
 at its codeword, adjacent literal pairs are fused, and the table is doubled with
@@ -68,16 +69,19 @@ table do not populate the fallback arrays. Code-length histograms use two
 interleaved accumulators for the 288-symbol combined tree and four for the
 smaller trees, breaking the repeated-bin dependency before one final reduction.
 Packed distance entries are formed once per symbol and written beside the fast
-table during the same scatter. The 9-bit builders maintain each next canonical
-code in reversed form and advance it by carry propagation instead of reversing
-every symbol. The match copy selects 32-byte AVX2, 16-byte SSE, 8-byte overlap
-propagation, or `memset` according to distance; padding makes its unconditional
-tail stores safe.
+table during the same scatter. The large-path 9-bit builders maintain each next
+canonical code in reversed form and advance it by carry propagation instead of
+reversing every symbol. The match copy selects 32-byte AVX2, 16-byte SSE, 8-byte
+overlap propagation, or `memset` according to distance; padding makes its
+unconditional tail stores safe.
 
 The 4 KB cutoff comes from measurements on the Ryzen 9950X3D. Lowering it from
 64 KB improved the full corpus by 3.6% and `textures_pk` by 6.9%. The combined
-table lost 2.2% on the exact 2-to-4 KB crossover set, so smaller streams retain
-the 9-bit path.
+table lost 2.2% on the exact 2-to-4 KB crossover set. The dedicated small path
+uses two 1,220-byte Huffman tables instead of three 20,452-byte general tables;
+its inflater frame is 3,008 bytes rather than 61,888. On the 62-image sub-4 KB
+set it measures 485.2 MP/s against 480.9 MP/s for the same front end backed by
+libdeflate.
 
 **CRC-32** folds four independent XMM accumulators over 64-byte groups with
 `PCLMULQDQ` (the reflected algorithm), collapses them to one, and finishes the
@@ -187,8 +191,9 @@ per-decode allocation. The more stable comparison is the per-image
 *ratio* against image-png: both decoders are timed microseconds apart on the same
 image, while absolute MP/s varies with CPU, boost, and thermal state.
 
-The published table uses the command above without timing overrides: 50 ms per
-image, at least 5 iterations and at most 2000 iterations, for all six decoders.
+The Ryzen 7950X table uses the command above without timing overrides: 50 ms per
+image, at least 5 iterations and at most 2000 iterations. The Ryzen 9950X3D
+table states its explicit 10 ms budget.
 
 ## Measurement
 
@@ -266,71 +271,34 @@ not part of the published QOI aggregate.
 
 ### Ryzen 9950X3D follow-up
 
-Ryzen 9950X3D, single thread at real-time priority, boost off, gcc 16.1,
+Ryzen 9950X3D, single thread at real-time priority, boost off, gcc 16.2.1,
 image-png v0.18.1 at `target-cpu=x86-64-v3`, and the same 2848-image corpus. The
-50 ms interleaved run measured:
+current header was measured on 2026-09-25 in a 10 ms interleaved run. Both
+decoders passed every image.
 
 | category        | ffpng | image-png | ratio |    N |
 |-----------------|------:|----------:|------:|-----:|
-| icon_64         | 218.4 |     226.2 | 0.966 |  213 |
-| photo_wikipedia | 157.7 |     158.5 | 0.995 |   49 |
-| photo_tecnick   | 234.7 |     235.1 | 0.998 |  100 |
-| textures_photo  | 149.3 |     149.3 | 1.000 |   20 |
-| photo_kodak     | 163.5 |     150.7 | 1.085 |   24 |
-| pngimg          | 309.9 |     281.7 | 1.100 |  187 |
-| screenshot_game | 334.1 |     300.1 | 1.114 |  618 |
-| textures_plants | 253.1 |     226.9 | 1.115 |   60 |
-| textures_pk     | 461.8 |     412.6 | 1.119 | 1002 |
-| textures_pk02   | 181.5 |     159.9 | 1.135 |  235 |
-| textures_pk01   | 223.3 |     193.0 | 1.157 |  113 |
-| icon_512        | 469.9 |     398.5 | 1.179 |  213 |
-| screenshot_web  | 726.4 |     412.7 | 1.760 |   14 |
-| **overall**     | **333.2** | **301.3** | **1.106** | 2848 |
+| photo_wikipedia | 161.5 |     157.7 | 1.024 |   49 |
+| textures_photo  | 153.1 |     149.4 | 1.025 |   20 |
+| photo_tecnick   | 243.6 |     233.9 | 1.041 |  100 |
+| photo_kodak     | 165.8 |     150.3 | 1.103 |   24 |
+| pngimg          | 316.5 |     281.6 | 1.124 |  187 |
+| textures_plants | 257.2 |     226.7 | 1.135 |   60 |
+| screenshot_game | 335.3 |     293.0 | 1.144 |  618 |
+| icon_512        | 466.5 |     395.4 | 1.180 |  213 |
+| textures_pk02   | 187.4 |     158.8 | 1.180 |  235 |
+| textures_pk01   | 227.3 |     191.7 | 1.186 |  113 |
+| icon_64         | 266.8 |     224.7 | 1.187 |  213 |
+| textures_pk     | 508.4 |     388.2 | 1.310 | 1002 |
+| screenshot_web  | 798.4 |     436.9 | 1.827 |   14 |
+| **overall**     | **352.6** | **292.8** | **1.204** | 2848 |
 
-The exact implementation from the published Zen 4 run initially produced a
-1.0298 overall ratio on this processor. I kept the result as regression data
-rather than replacing the Zen 4 numbers. Immediately before the
-shifted-window change, the current implementation measured 323.9 MP/s in the
-same selected run; shifted windows measured 333.2 MP/s, a paired 2.88% gain.
-Both decoder orders in separate full-corpus runs improved, and every category
-improved against that pre-change implementation.
-
-Lowering the combined-table threshold from 64 KB to its measured 4 KB crossover
-improved the current implementation from 332.2 to 344.1
-MP/s and from 332.0 to 344.1 MP/s in a 10 ms full-corpus A/B/B/A sequence. The
-Huffman-builder changes then improved the committed 4 KB implementation from
-344.318 to 350.032 MP/s in a controlled 10 ms full-corpus comparison, a 1.659%
-gain. All 13 categories improved; `textures_pk` gained 2.44%, and the exact
-4-to-32 KB set gained 3.59% in paired 20 ms runs.
-
-Maintaining incrementally reversed canonical codes improved the 62-file sub-4
-KB set from 84.4% to 86.9% of the `ldpng` implementation bound in
-a production-order 10 ms A/B/B/A comparison, a 2.962% paired-ratio gain. The
-final geomeans were 409.5 versus 471.2 MP/s. A zero-loss cycles profile put
-`huff_build` at 13.29%, down from 14.12%. Sorting and doubling the direct tables
-reduced builder samples further in an experimental link, but regressed the
-production layout; forcing 1 KB code alignment made the result placement
-dependent and was rejected.
-
-The current 10 ms interleaved `image-png,ffpng` run on 2026-09-02 used the same
-boost-disabled configuration with gcc 16.2.1. It measured:
-
-| category        | ffpng | image-png | ratio |    N |
-|-----------------|------:|----------:|------:|-----:|
-| photo_wikipedia | 162.1 |     156.5 | 1.036 |   49 |
-| textures_photo  | 153.5 |     147.7 | 1.040 |   20 |
-| photo_tecnick   | 245.4 |     234.3 | 1.048 |  100 |
-| pngimg          | 315.6 |     279.4 | 1.130 |  187 |
-| photo_kodak     | 165.7 |     146.3 | 1.133 |   24 |
-| screenshot_game | 336.8 |     293.8 | 1.146 |  618 |
-| textures_plants | 257.2 |     222.0 | 1.159 |   60 |
-| icon_64         | 266.2 |     224.9 | 1.184 |  213 |
-| icon_512        | 465.0 |     389.5 | 1.194 |  213 |
-| textures_pk02   | 187.0 |     155.3 | 1.203 |  235 |
-| textures_pk01   | 226.9 |     187.9 | 1.208 |  113 |
-| textures_pk     | 525.7 |     411.3 | 1.278 | 1002 |
-| screenshot_web  | 824.5 |     437.6 | 1.884 |   14 |
-| **overall**     | **357.0** | **297.5** | **1.200** | 2848 |
+ffpng is faster in all 13 categories and by 20.4% overall. These are natural
+single-header link results: neither implementation was positioned to favor a
+particular instruction-cache or branch-predictor layout. Function placement can
+move individual category ratios between separately linked binaries, so changes
+to ffpng itself are evaluated with same-binary old/new A/B measurements rather
+than differences between historical competitor tables.
 
 ## The limit
 
@@ -340,18 +308,17 @@ table-load addresses form a dependent chain dominated by L1 load-use latency.
 Carrying shifted windows removes cumulative-count work from that chain, and
 delaying the fourth lookup reduces live-range pressure, but neither removes the
 load-use dependency. In the current boost-disabled Ryzen 9950X3D run, ffpng
-reaches 245.4 MP/s on `photo_tecnick`, 104.8% of image-png's measured 234.3
+reaches 243.6 MP/s on `photo_tecnick`, 104.1% of image-png's measured 233.9
 MP/s, but that competitor ratio is not a hardware roofline. I have not
 established a port-pressure or load-latency roofline, so this does not show that
 the loop is at its hardware limit.
 
-For small match-heavy data, a controlled 10 ms comparison on the same
-boost-disabled Ryzen 9950X3D measured the same front end with libdeflate inflate
-at 506.6 MP/s on `textures_pk`, against ffpng's 504.6. ffpng reaches 99.6% of
-that measured implementation bound and is 2.9% ahead on the 4-to-32 KB set. The
-remaining shortfall is concentrated in the 62 files below 4 KB that retain the
-small-stream path: 409.5 MP/s against 471.2, or 86.9% of the implementation
-bound. libdeflate provides an implementation bound, not a hardware roofline.
+For the 62 files below 4 KB, a controlled 50 ms comparison on the same
+boost-disabled Ryzen 9950X3D measured 485.2 MP/s for ffpng and 480.9 MP/s for
+the exact same front end backed by libdeflate. Ffpng reaches 100.9% of that
+measured implementation bound: stored blocks are 1.4% ahead, dynamic blocks are
+1.3% ahead, and the five fixed-block images remain 3.8% behind. Libdeflate
+provides an implementation bound, not a hardware roofline.
 
 ## Layout
 

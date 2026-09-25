@@ -57,6 +57,7 @@ struct bitreader {
 
 #define FAST_BITS 9
 #define FAST12_BITS 12
+#define SMALL_FAST_BITS 8
 // comb packs code length in 0..7, literal advance in 8..9, pair length in 10..13, EOB/LIT in 14/15, payload in 16..31; zero selects canonical decoding.
 #define COMB_LIT 0x8000u
 #define COMB_EOB 0x4000u
@@ -76,6 +77,18 @@ struct huff {
 	uint16_t firstsymbol[16];
 	uint8_t size[288];
 	uint16_t value[288];
+};
+
+struct small_huff {
+	uint16_t fast[1 << SMALL_FAST_BITS];
+	uint16_t slow[288];
+	uint16_t firstcode[16];
+	int32_t maxcode[17];
+	uint16_t firstsymbol[16];
+};
+
+struct small_cl_huff {
+	uint8_t fast[128];
 };
 
 // Rows beyond the DEFLATE window are safe to mutate and consume while still resident in L2.
@@ -509,6 +522,201 @@ static int32_t huff_build(struct huff *h, uint8_t *lengths, uint32_t num, uint32
 	return 0;
 }
 
+// [=]===^=[ small_huff_build ]================================================[=]
+static int32_t small_huff_build(struct small_huff *h, uint8_t *lengths, uint32_t num, uint32_t distance) {
+	uint32_t sizes[17] = { 0 };
+	uint32_t sizes_alt[17] = { 0 };
+	uint32_t sizes_alt2[17] = { 0 };
+	uint32_t sizes_alt3[17] = { 0 };
+	uint32_t next_code[16];
+	uint32_t next_rev[SMALL_FAST_BITS + 1];
+	uint32_t i = 0;
+	for(; i + 3 < num; i += 4) {
+		++sizes[lengths[i]];
+		++sizes_alt[lengths[i + 1]];
+		++sizes_alt2[lengths[i + 2]];
+		++sizes_alt3[lengths[i + 3]];
+	}
+	for(; i < num; ++i) {
+		++sizes[lengths[i]];
+	}
+	for(i = 0; i < 17; ++i) {
+		sizes[i] += sizes_alt[i] + sizes_alt2[i] + sizes_alt3[i];
+	}
+	sizes[0] = 0;
+	for(i = 1; i < 16; ++i) {
+		if(sizes[i] > (1u << i)) {
+			return -1;
+		}
+	}
+
+	uint32_t code = 0;
+	uint32_t symbols = 0;
+	for(i = 1; i < 16; ++i) {
+		next_code[i] = code;
+		h->firstcode[i] = (uint16_t)code;
+		h->firstsymbol[i] = (uint16_t)symbols;
+		code += sizes[i];
+		if(sizes[i] && code - 1 >= (1u << i)) {
+			return -1;
+		}
+		h->maxcode[i] = (int32_t)(code << (16 - i));
+		code <<= 1;
+		symbols += sizes[i];
+	}
+	h->maxcode[16] = 0x10000;
+	for(i = 1; i <= SMALL_FAST_BITS; ++i) {
+		if(sizes[i]) {
+			next_rev[i] = bit_reverse16(next_code[i], i);
+		}
+	}
+
+	memset(h->fast, 0, sizeof(h->fast));
+	for(i = 0; i < num; ++i) {
+		uint32_t s = lengths[i];
+		if(s > SMALL_FAST_BITS) {
+			uint32_t idx = next_code[s] - h->firstcode[s] + h->firstsymbol[s];
+			h->slow[idx] = (uint16_t)((s << 9) | i);
+			++next_code[s];
+
+		} else if(s) {
+			uint32_t j = next_rev[s];
+			uint16_t entry;
+			if(distance) {
+				entry = i < 30 ? (uint16_t)(s | ((uint32_t)dist_extra[i] << 4) | (i << 8)) : (uint16_t)(s | (i << 8));
+
+			} else {
+				entry = (uint16_t)((s << 9) | i);
+			}
+			while(j < (1u << SMALL_FAST_BITS)) {
+				h->fast[j] = entry;
+				j += 1u << s;
+			}
+			uint32_t bit = 1u << (s - 1);
+			while(next_rev[s] & bit) {
+				next_rev[s] ^= bit;
+				bit >>= 1;
+			}
+			next_rev[s] ^= bit;
+		}
+	}
+	return 0;
+}
+
+// [=]===^=[ small_cl_huff_build ]=============================================[=]
+static int32_t small_cl_huff_build(struct small_cl_huff *h, uint8_t *lengths) {
+	uint32_t sizes[8] = { 0 };
+	uint32_t next_code[8];
+	uint32_t next_rev[8];
+	for(uint32_t i = 0; i < 19; ++i) {
+		++sizes[lengths[i]];
+	}
+	sizes[0] = 0;
+	uint32_t code = 0;
+	for(uint32_t i = 1; i < 8; ++i) {
+		if(sizes[i] > (1u << i)) {
+			return -1;
+		}
+		next_code[i] = code;
+		code += sizes[i];
+		if(sizes[i] && code - 1 >= (1u << i)) {
+			return -1;
+		}
+		code <<= 1;
+		next_rev[i] = bit_reverse16(next_code[i], i);
+	}
+
+	memset(h->fast, 0, sizeof(h->fast));
+	for(uint32_t i = 0; i < 19; ++i) {
+		uint32_t s = lengths[i];
+		if(s) {
+			uint32_t j = next_rev[s];
+			uint8_t entry = (uint8_t)((i << 3) | s);
+			while(j < 128) {
+				h->fast[j] = entry;
+				j += 1u << s;
+			}
+			uint32_t bit = 1u << (s - 1);
+			while(next_rev[s] & bit) {
+				next_rev[s] ^= bit;
+				bit >>= 1;
+			}
+			next_rev[s] ^= bit;
+		}
+	}
+	return 0;
+}
+
+// [=]===^=[ small_huff_decode ]===============================================[=]
+static inline int32_t small_huff_decode(struct bitreader *b, struct small_huff *h) {
+	if(b->bitcnt < 16) {
+		refill(b);
+	}
+	uint32_t entry = h->fast[b->bitbuf & ((1u << SMALL_FAST_BITS) - 1)];
+	if(entry) {
+		uint32_t s = entry >> 9;
+		b->bitbuf >>= s;
+		b->bitcnt -= s;
+		return (int32_t)(entry & 511);
+	}
+	uint32_t key = bit_reverse16((uint32_t)(b->bitbuf & 0xffff), 16);
+	uint32_t s = SMALL_FAST_BITS + 1;
+	while((int32_t)key >= h->maxcode[s]) {
+		++s;
+	}
+	if(s >= 16) {
+		return -1;
+	}
+	uint32_t idx = (key >> (16 - s)) - h->firstcode[s] + h->firstsymbol[s];
+	if(idx >= 288 || h->slow[idx] >> 9 != s) {
+		return -1;
+	}
+	b->bitbuf >>= s;
+	b->bitcnt -= s;
+	return h->slow[idx] & 511;
+}
+
+// [=]===^=[ small_huff_decode_nf ]============================================[=]
+static inline int32_t small_huff_decode_nf(struct bitreader *b, struct small_huff *h) {
+	uint32_t entry = h->fast[b->bitbuf & ((1u << SMALL_FAST_BITS) - 1)];
+	if(entry) {
+		uint32_t s = entry >> 9;
+		b->bitbuf >>= s;
+		b->bitcnt -= s;
+		return (int32_t)(entry & 511);
+	}
+	uint32_t key = bit_reverse16((uint32_t)(b->bitbuf & 0xffff), 16);
+	uint32_t s = SMALL_FAST_BITS + 1;
+	while((int32_t)key >= h->maxcode[s]) {
+		++s;
+	}
+	if(s >= 16) {
+		return -1;
+	}
+	uint32_t idx = (key >> (16 - s)) - h->firstcode[s] + h->firstsymbol[s];
+	if(idx >= 288 || h->slow[idx] >> 9 != s) {
+		return -1;
+	}
+	b->bitbuf >>= s;
+	b->bitcnt -= s;
+	return h->slow[idx] & 511;
+}
+
+// [=]===^=[ small_cl_huff_decode ]============================================[=]
+static inline int32_t small_cl_huff_decode(struct bitreader *b, struct small_cl_huff *h) {
+	if(b->bitcnt < 16) {
+		refill(b);
+	}
+	uint32_t entry = h->fast[b->bitbuf & 127];
+	if(!entry) {
+		return -1;
+	}
+	uint32_t s = entry & 7;
+	b->bitbuf >>= s;
+	b->bitcnt -= s;
+	return (int32_t)(entry >> 3);
+}
+
 // [=]===^=[ huff_decode ]=====================================================[=]
 static inline int32_t huff_decode(struct bitreader *b, struct huff *h) {
 	if(b->bitcnt < 16) {
@@ -713,6 +921,86 @@ static inline int32_t do_match_small(struct bitreader *b, uint32_t sym, struct h
 		b->bitcnt -= s;
 		distance = dist_base[dsym] + getbits(b, dist_extra[dsym]);
 	}
+	if(distance > *pos || *pos + length > outsize) {
+		return -1;
+	}
+	copy_match(out, *pos, distance, length);
+	*pos += length;
+	return 0;
+}
+
+// [=]===^=[ small_do_match ]==================================================[=]
+__attribute__((always_inline))
+static inline int32_t small_do_match(struct bitreader *b, uint32_t sym, struct small_huff *dist, uint8_t *out, size_t *pos, size_t outsize) {
+	uint32_t li = sym - 257;
+	if(li >= 29) {
+		return -1;
+	}
+	size_t length = length_base[li] + getbits(b, length_extra[li]);
+	if(b->bitcnt < 16) {
+		refill(b);
+	}
+	uint32_t entry = dist->fast[b->bitbuf & ((1u << SMALL_FAST_BITS) - 1)];
+	size_t distance;
+	if(entry) {
+		uint32_t code_bits = entry & 15;
+		uint32_t extra = (entry >> 4) & 15;
+		uint32_t symbol = entry >> 8;
+		if(symbol >= 30) {
+			return -1;
+		}
+		uint32_t base = symbol < 4 ? symbol + 1 : 1 + ((2 | (symbol & 1)) << extra);
+		b->bitbuf >>= code_bits;
+		b->bitcnt -= code_bits;
+		distance = base + getbits(b, extra);
+
+	} else {
+		uint32_t key = bit_reverse16((uint32_t)(b->bitbuf & 0xffff), 16);
+		uint32_t s = SMALL_FAST_BITS + 1;
+		while((int32_t)key >= dist->maxcode[s]) {
+			++s;
+		}
+		if(s >= 16) {
+			return -1;
+		}
+		uint32_t idx = (key >> (16 - s)) - dist->firstcode[s] + dist->firstsymbol[s];
+		if(idx >= 288 || dist->slow[idx] >> 9 != s) {
+			return -1;
+		}
+		uint32_t symbol = dist->slow[idx] & 511;
+		if(symbol >= 30) {
+			return -1;
+		}
+		b->bitbuf >>= s;
+		b->bitcnt -= s;
+		distance = dist_base[symbol] + getbits(b, dist_extra[symbol]);
+	}
+	if(distance > *pos || *pos + length > outsize) {
+		return -1;
+	}
+	copy_match(out, *pos, distance, length);
+	*pos += length;
+	return 0;
+}
+
+// [=]===^=[ small_do_fixed_match ]============================================[=]
+__attribute__((always_inline))
+static inline int32_t small_do_fixed_match(struct bitreader *b, uint32_t sym, uint8_t *out, size_t *pos, size_t outsize) {
+	uint32_t li = sym - 257;
+	if(li >= 29) {
+		return -1;
+	}
+	size_t length = length_base[li] + getbits(b, length_extra[li]);
+	if(b->bitcnt < 16) {
+		refill(b);
+	}
+	uint32_t symbol = bit_reverse16((uint32_t)b->bitbuf & 31, 5);
+	b->bitbuf >>= 5;
+	b->bitcnt -= 5;
+	if(symbol >= 30) {
+		return -1;
+	}
+	size_t distance = dist_base[symbol] + getbits(b, dist_extra[symbol]);
 	if(distance > *pos || *pos + length > outsize) {
 		return -1;
 	}
@@ -1131,6 +1419,246 @@ static int32_t sink_consume(struct sink *s, size_t pos, size_t window) {
 		++s->crow;
 	}
 	return 0;
+}
+
+// [=]===^=[ small_fixed_decode ]==============================================[=]
+static inline int32_t small_fixed_decode(struct bitreader *b) {
+	uint32_t key = bit_reverse16((uint32_t)b->bitbuf & 511, 9);
+	uint32_t code = key >> 2;
+	uint32_t symbol;
+	uint32_t size;
+	if(code < 24) {
+		symbol = code + 256;
+		size = 7;
+
+	} else {
+		code = key >> 1;
+		if(code < 192) {
+			symbol = code - 48;
+			size = 8;
+
+		} else if(code < 200) {
+			symbol = code + 88;
+			size = 8;
+
+		} else {
+			symbol = key - 256;
+			size = 9;
+		}
+	}
+	b->bitbuf >>= size;
+	b->bitcnt -= size;
+	return (int32_t)symbol;
+}
+
+// [=]===^=[ inflate_small_dynamic_tables ]====================================[=]
+static int32_t inflate_small_dynamic_tables(struct bitreader *b, struct small_huff *lit, struct small_huff *dist) {
+	uint32_t hlit = getbits(b, 5) + 257;
+	uint32_t hdist = getbits(b, 5) + 1;
+	uint32_t hclen = getbits(b, 4) + 4;
+
+	uint8_t cl_lengths[19] = { 0 };
+	for(uint32_t i = 0; i < hclen; ++i) {
+		cl_lengths[clcidx[i]] = (uint8_t)getbits(b, 3);
+	}
+	struct small_cl_huff cl;
+	if(small_cl_huff_build(&cl, cl_lengths) != 0) {
+		return -1;
+	}
+
+	uint8_t lengths[288 + 32];
+	uint32_t n = 0;
+	uint32_t total = hlit + hdist;
+	while(n < total) {
+		int32_t sym = small_cl_huff_decode(b, &cl);
+		if(sym < 0) {
+			return -1;
+		}
+		if(sym < 16) {
+			lengths[n++] = (uint8_t)sym;
+
+		} else if(sym == 16) {
+			if(n == 0) {
+				return -1;
+			}
+			uint32_t rep = getbits(b, 2) + 3;
+			uint8_t prev = lengths[n - 1];
+			while(rep-- && n < total) {
+				lengths[n++] = prev;
+			}
+
+		} else if(sym == 17) {
+			uint32_t rep = getbits(b, 3) + 3;
+			while(rep-- && n < total) {
+				lengths[n++] = 0;
+			}
+
+		} else {
+			uint32_t rep = getbits(b, 7) + 11;
+			while(rep-- && n < total) {
+				lengths[n++] = 0;
+			}
+		}
+	}
+
+	if(small_huff_build(lit, lengths, hlit, 0) != 0 || small_huff_build(dist, lengths + hlit, hdist, 1) != 0) {
+		return -1;
+	}
+	return 0;
+}
+
+// [=]===^=[ inflate_small_fixed_block ]=======================================[=]
+static int32_t inflate_small_fixed_block(struct bitreader *b, uint8_t *out, size_t outsize, size_t *outpos) {
+	size_t pos = *outpos;
+	for(;;) {
+		if(b->in + 8 <= b->end && pos + 3 <= outsize) {
+			refill(b);
+			int32_t sym = small_fixed_decode(b);
+			if(sym < 256) {
+				out[pos++] = (uint8_t)sym;
+				sym = small_fixed_decode(b);
+				if(sym < 256) {
+					out[pos++] = (uint8_t)sym;
+					sym = small_fixed_decode(b);
+					if(sym < 256) {
+						out[pos++] = (uint8_t)sym;
+						continue;
+					}
+				}
+			}
+			if(sym == 256) {
+				*outpos = pos;
+				return 0;
+			}
+			if(small_do_fixed_match(b, (uint32_t)sym, out, &pos, outsize)) {
+				*outpos = pos;
+				return -1;
+			}
+			continue;
+		}
+
+		refill(b);
+		int32_t sym = small_fixed_decode(b);
+		if(sym < 256) {
+			if(pos >= outsize) {
+				*outpos = pos;
+				return -1;
+			}
+			out[pos++] = (uint8_t)sym;
+			continue;
+		}
+		if(sym == 256) {
+			*outpos = pos;
+			return 0;
+		}
+		if(small_do_fixed_match(b, (uint32_t)sym, out, &pos, outsize)) {
+			*outpos = pos;
+			return -1;
+		}
+	}
+}
+
+// [=]===^=[ inflate_small_dynamic_block ]=====================================[=]
+static int32_t inflate_small_dynamic_block(struct bitreader *b, struct small_huff *lit, struct small_huff *dist, uint8_t *out, size_t outsize, size_t *outpos) {
+	size_t pos = *outpos;
+	for(;;) {
+		if(b->in + 8 <= b->end && pos + 3 <= outsize) {
+			refill(b);
+			int32_t sym = small_huff_decode_nf(b, lit);
+			if(sym < 256) {
+				out[pos++] = (uint8_t)sym;
+				sym = small_huff_decode_nf(b, lit);
+				if(sym < 256) {
+					out[pos++] = (uint8_t)sym;
+					sym = small_huff_decode_nf(b, lit);
+					if(sym < 256) {
+						out[pos++] = (uint8_t)sym;
+						continue;
+					}
+				}
+			}
+			if(sym == 256) {
+				*outpos = pos;
+				return 0;
+			}
+			if(sym < 0 || small_do_match(b, (uint32_t)sym, dist, out, &pos, outsize)) {
+				*outpos = pos;
+				return -1;
+			}
+			continue;
+		}
+
+		int32_t sym = small_huff_decode(b, lit);
+		if(sym < 256) {
+			if(sym < 0 || pos >= outsize) {
+				*outpos = pos;
+				return -1;
+			}
+			out[pos++] = (uint8_t)sym;
+			continue;
+		}
+		if(sym == 256) {
+			*outpos = pos;
+			return 0;
+		}
+		if(small_do_match(b, (uint32_t)sym, dist, out, &pos, outsize)) {
+			*outpos = pos;
+			return -1;
+		}
+	}
+}
+
+// [=]===^=[ inflate_small_stream ]============================================[=]
+__attribute__((noinline, aligned(512)))
+static int32_t inflate_small_stream(uint8_t *in, size_t inlen, uint8_t *out, size_t outsize) {
+	struct bitreader b = { in + 2, in + inlen, 0, 0 };
+	size_t outpos = 0;
+	for(;;) {
+		uint32_t bfinal = getbits(&b, 1);
+		uint32_t btype = getbits(&b, 2);
+		if(btype == 0) {
+			uint32_t drop = b.bitcnt & 7;
+			b.bitbuf >>= drop;
+			b.bitcnt -= drop;
+			uint32_t len = getbits(&b, 16);
+			uint32_t nlen = getbits(&b, 16);
+			if((len ^ 0xffff) != nlen || outpos + len > outsize || len > b.bitcnt / 8 + (size_t)(b.end - b.in)) {
+				return -1;
+			}
+			uint32_t buffered = len < b.bitcnt / 8 ? len : b.bitcnt / 8;
+			for(uint32_t i = 0; i < buffered; ++i) {
+				out[outpos++] = (uint8_t)b.bitbuf;
+				b.bitbuf >>= 8;
+				b.bitcnt -= 8;
+			}
+			uint32_t remaining = len - buffered;
+			if(remaining) {
+				b.bitbuf = 0;
+				memcpy(out + outpos, b.in, remaining);
+				b.in += remaining;
+				outpos += remaining;
+			}
+
+		} else if(btype == 1) {
+			if(inflate_small_fixed_block(&b, out, outsize, &outpos)) {
+				return -1;
+			}
+
+		} else if(btype == 2) {
+			struct small_huff lit;
+			struct small_huff dist;
+			if(inflate_small_dynamic_tables(&b, &lit, &dist) || inflate_small_dynamic_block(&b, &lit, &dist, out, outsize, &outpos)) {
+				return -1;
+			}
+
+		} else {
+			return -1;
+		}
+		if(bfinal) {
+			break;
+		}
+	}
+	return outpos == outsize ? 0 : -1;
 }
 
 // [=]===^=[ refill_values ]===================================================[=]
@@ -1580,8 +2108,9 @@ static int32_t inflate_dynamic_tables(struct bitreader *b, struct huff *lit, str
 	return 0;
 }
 
-// [=]===^=[ inflate_stream ]====================================================[=]
-static int32_t inflate_stream(uint8_t *in, size_t inlen, uint8_t *out, size_t outsize, uint32_t big, struct sink *sink) {
+// [=]===^=[ inflate_large_stream ]============================================[=]
+__attribute__((noinline, aligned(512)))
+static int32_t inflate_large_stream(uint8_t *in, size_t inlen, uint8_t *out, size_t outsize, uint32_t big, struct sink *sink) {
 	if(inlen < 2) {
 		return -1;
 	}
@@ -1638,6 +2167,27 @@ static int32_t inflate_stream(uint8_t *in, size_t inlen, uint8_t *out, size_t ou
 	}
 	return outpos == outsize ? 0 : -1;
 }
+
+// [=]===^=[ inflate_stream ]==================================================[=]
+#if defined(FFPNG_EXTERNAL_INFLATE)
+#define FFPNG_INFLATE_LINKAGE
+#else
+#define FFPNG_INFLATE_LINKAGE static
+#endif
+FFPNG_INFLATE_LINKAGE int32_t inflate_stream(uint8_t *in, size_t inlen, uint8_t *out, size_t outsize, uint32_t big, struct sink *sink) {
+	if(!big) {
+		if(inlen < 2 || (in[0] & 0x0f) != 8 || ((in[0] << 8 | in[1]) % 31) != 0 || (in[1] & 0x20)) {
+			return -1;
+		}
+		return inflate_small_stream(in, inlen, out, outsize);
+	}
+	return inflate_large_stream(in, inlen, out, outsize, big, sink);
+}
+#undef FFPNG_INFLATE_LINKAGE
+
+#ifndef FFPNG_INFLATE_STREAM
+#define FFPNG_INFLATE_STREAM inflate_stream
+#endif
 
 // [=]===^=[ output_channels ]=================================================[=]
 static uint32_t output_channels(int32_t ct, uint32_t trns_len) {
@@ -1905,7 +2455,7 @@ int pd_decode(uint8_t *data, size_t len, struct pd_image *out) {
 		struct sink sink = { raw, pixels, 0, plte, trns, pal32_ptr, stride, row_bytes, 0, height, width, bpp, bd, out_ch, eff_trns, ct };
 		struct sink *sp = raw_size > STREAM_MIN ? &sink : 0;
 		uint32_t big = raw_size >= BIG_MIN ? (raw_size / 5 < idat_len / 2 ? 2 : 1) : 0;
-		if(!raw || inflate_stream(idat, idat_len, raw, raw_size, big, sp) != 0 || sink_consume(&sink, raw_size, 0) != 0) {
+		if(!raw || FFPNG_INFLATE_STREAM(idat, idat_len, raw, raw_size, big, sp) != 0 || sink_consume(&sink, raw_size, 0) != 0) {
 			if(raw_owned) {
 				FFPNG_FREE(raw);
 			}
@@ -1922,7 +2472,7 @@ int pd_decode(uint8_t *data, size_t len, struct pd_image *out) {
 		uint8_t *raw = raw_owned ? FFPNG_MALLOC(raw_size + COPY_PAD) : raw_grow(raw_size);
 		uint8_t *temp = FFPNG_MALLOC(temp_size);
 		uint32_t big = raw_size >= BIG_MIN ? (raw_size / 5 < idat_len / 2 ? 2 : 1) : 0;
-		if(!raw || !temp || inflate_stream(idat, idat_len, raw, raw_size, big, 0) != 0) {
+		if(!raw || !temp || FFPNG_INFLATE_STREAM(idat, idat_len, raw, raw_size, big, 0) != 0) {
 			if(raw_owned) {
 				FFPNG_FREE(raw);
 			}
