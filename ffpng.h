@@ -1060,51 +1060,109 @@ static void unfilter_up(uint8_t *cur, uint8_t *prev, size_t n) {
 }
 
 // [=]===^=[ paeth_predict_simd ]==============================================[=]
-// The u16 absolute-value form shortens the latency-bound chain; an 8-bit saturating-subtract form regressed.
-static inline __m128i paeth_predict_simd(__m128i a, __m128i b, __m128i c) {
-	__m128i pa = _mm_abs_epi16(_mm_sub_epi16(b, c));
-	__m128i pb = _mm_abs_epi16(_mm_sub_epi16(a, c));
-	__m128i pc = _mm_abs_epi16(_mm_sub_epi16(_mm_add_epi16(a, b), _mm_add_epi16(c, c)));
-	__m128i not_b = _mm_cmpgt_epi16(pb, pc);
-	__m128i pred = _mm_blendv_epi8(b, c, not_b);
-	__m128i not_a = _mm_or_si128(_mm_cmpgt_epi16(pa, pb), _mm_cmpgt_epi16(pa, pc));
-	return _mm_blendv_epi8(a, pred, not_a);
+static inline __m128i paeth_predict_simd(__m128i a, __m128i b, __m128i c, __m128i d) {
+	__m128i lo = _mm_min_epi16(a, b);
+	__m128i hi = _mm_max_epi16(a, b);
+	__m128i threshold = _mm_sub_epi16(d, a);
+	__m128i pred = _mm_blendv_epi8(lo, c, _mm_cmpgt_epi16(hi, threshold));
+	return _mm_blendv_epi8(hi, pred, _mm_cmpgt_epi16(threshold, lo));
+
 }
 
 // [=]===^=[ paeth_simd_bpp4 ]=================================================[=]
+// Keep the reconstructed left pixel in the low lanes; moving it between lanes lengthens the recurrence.
 static void paeth_simd_bpp4(uint8_t *cur, uint8_t *prev, size_t n) {
-	__m128i mask = _mm_set1_epi16(0xff);
 	__m128i a = _mm_setzero_si128();
-	__m128i c = _mm_setzero_si128();
-	for(size_t i = 0; i < n; i += 4) {
+	__m128i prev_tail = _mm_setzero_si128();
+	size_t i = 0;
+
+	for(; i + 16 <= n; i += 16) {
+		__m128i above = _mm_loadu_si128((__m128i *)(prev + i));
+		__m128i filtered = _mm_loadu_si128((__m128i *)(cur + i));
+		__m128i above_left = _mm_alignr_epi8(above, prev_tail, 12);
+		__m128i b0 = _mm_cvtepu8_epi16(above);
+		__m128i b1 = _mm_cvtepu8_epi16(_mm_srli_si128(above, 8));
+		__m128i c0 = _mm_cvtepu8_epi16(above_left);
+		__m128i c1 = _mm_cvtepu8_epi16(_mm_srli_si128(above_left, 8));
+		__m128i f0 = _mm_cvtepu8_epi16(filtered);
+		__m128i f1 = _mm_cvtepu8_epi16(_mm_srli_si128(filtered, 8));
+		__m128i d0 = _mm_sub_epi16(_mm_add_epi16(c0, _mm_add_epi16(c0, c0)), b0);
+		__m128i d1 = _mm_sub_epi16(_mm_add_epi16(c1, _mm_add_epi16(c1, c1)), b1);
+		__m128i p0 = _mm_add_epi8(paeth_predict_simd(a, b0, c0, d0), f0);
+		__m128i p1 = _mm_add_epi8(paeth_predict_simd(p0, _mm_srli_si128(b0, 8), _mm_srli_si128(c0, 8), _mm_srli_si128(d0, 8)), _mm_srli_si128(f0, 8));
+		__m128i p2 = _mm_add_epi8(paeth_predict_simd(p1, b1, c1, d1), f1);
+		__m128i p3 = _mm_add_epi8(paeth_predict_simd(p2, _mm_srli_si128(b1, 8), _mm_srli_si128(c1, 8), _mm_srli_si128(d1, 8)), _mm_srli_si128(f1, 8));
+		__m128i result = _mm_packus_epi16(_mm_unpacklo_epi64(p0, p1), _mm_unpacklo_epi64(p2, p3));
+
+		_mm_storeu_si128((__m128i *)(cur + i), result);
+		a = p3;
+		prev_tail = above;
+
+	}
+
+	__m128i c = _mm_cvtepu8_epi16(_mm_srli_si128(prev_tail, 12));
+
+	for(; i < n; i += 4) {
 		__m128i b = load4_u16(prev + i);
-		__m128i pred = paeth_predict_simd(a, b, c);
-		__m128i cv = load4_u16(cur + i);
-		__m128i res = _mm_and_si128(_mm_add_epi16(cv, pred), mask);
+		__m128i d = _mm_sub_epi16(_mm_add_epi16(c, _mm_add_epi16(c, c)), b);
+		__m128i res = _mm_add_epi8(load4_u16(cur + i), paeth_predict_simd(a, b, c, d));
+
 		store4(cur + i, res);
 		a = res;
 		c = b;
+
 	}
 }
 
 // [=]===^=[ paeth_simd_bpp3 ]=================================================[=]
 static void paeth_simd_bpp3(uint8_t *cur, uint8_t *prev, size_t n) {
-	__m128i mask = _mm_set1_epi16(0xff);
+	__m128i pack = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
 	__m128i a = _mm_setzero_si128();
-	__m128i c = _mm_setzero_si128();
+	__m128i prev_tail = _mm_setzero_si128();
 	size_t i = 0;
-	// Loads read 4 bytes, so the SIMD body stops with one pixel of slack.
+
+	for(; i + 16 <= n; i += 12) {
+		__m128i above = _mm_loadu_si128((__m128i *)(prev + i));
+		__m128i filtered = _mm_loadu_si128((__m128i *)(cur + i));
+		__m128i above_left = _mm_alignr_epi8(above, _mm_slli_si128(prev_tail, 4), 13);
+		__m128i b0 = _mm_cvtepu8_epi16(above);
+		__m128i b1 = _mm_cvtepu8_epi16(_mm_srli_si128(above, 6));
+		__m128i c0 = _mm_cvtepu8_epi16(above_left);
+		__m128i c1 = _mm_cvtepu8_epi16(_mm_srli_si128(above_left, 6));
+		__m128i f0 = _mm_cvtepu8_epi16(filtered);
+		__m128i f1 = _mm_cvtepu8_epi16(_mm_srli_si128(filtered, 6));
+		__m128i d0 = _mm_sub_epi16(_mm_add_epi16(c0, _mm_add_epi16(c0, c0)), b0);
+		__m128i d1 = _mm_sub_epi16(_mm_add_epi16(c1, _mm_add_epi16(c1, c1)), b1);
+		__m128i p0 = _mm_add_epi8(paeth_predict_simd(a, b0, c0, d0), f0);
+		__m128i p1 = _mm_add_epi8(paeth_predict_simd(p0, _mm_srli_si128(b0, 6), _mm_srli_si128(c0, 6), _mm_srli_si128(d0, 6)), _mm_srli_si128(f0, 6));
+		__m128i p2 = _mm_add_epi8(paeth_predict_simd(p1, b1, c1, d1), f1);
+		__m128i p3 = _mm_add_epi8(paeth_predict_simd(p2, _mm_srli_si128(b1, 6), _mm_srli_si128(c1, 6), _mm_srli_si128(d1, 6)), _mm_srli_si128(f1, 6));
+		__m128i result = _mm_shuffle_epi8(_mm_packus_epi16(_mm_unpacklo_epi64(p0, p1), _mm_unpacklo_epi64(p2, p3)), pack);
+		uint32_t tail = (uint32_t)_mm_extract_epi32(result, 2);
+
+		_mm_storel_epi64((__m128i *)(cur + i), result);
+		memcpy(cur + i + 8, &tail, 4);
+		a = p3;
+		prev_tail = above;
+
+	}
+
+	__m128i c = _mm_cvtepu8_epi16(_mm_srli_si128(prev_tail, 9));
+
 	for(; i + 4 <= n; i += 3) {
 		__m128i b = load4_u16(prev + i);
-		__m128i pred = paeth_predict_simd(a, b, c);
-		__m128i cv = load4_u16(cur + i);
-		__m128i res = _mm_and_si128(_mm_add_epi16(cv, pred), mask);
+		__m128i d = _mm_sub_epi16(_mm_add_epi16(c, _mm_add_epi16(c, c)), b);
+		__m128i res = _mm_add_epi8(load4_u16(cur + i), paeth_predict_simd(a, b, c, d));
+
 		store3(cur + i, res);
 		a = res;
 		c = b;
+
 	}
+
 	for(; i < n; ++i) {
-		cur[i] = (uint8_t)(cur[i] + paeth(cur[i - 3], prev[i], prev[i - 3]));
+		cur[i] = (uint8_t)(cur[i] + paeth(i >= 3 ? cur[i - 3] : 0, prev[i], i >= 3 ? prev[i - 3] : 0));
+
 	}
 }
 
