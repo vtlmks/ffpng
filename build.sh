@@ -18,10 +18,22 @@ DECFLAGS="-std=c99 -O2 -march=x86-64-v3 -mbmi -mbmi2 -mpclmul \
 	-ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables \
 	-U_FORTIFY_SOURCE -Wall -Wextra"
 
+set --
+if [ -n "${BLEND2D_DIR:-}" ]; then
+	cmake -S "$BLEND2D_DIR" -B "$BLEND2D_DIR/build-ffpng" -DCMAKE_BUILD_TYPE=Release -DBLEND2D_STATIC=ON -DBLEND2D_NO_JIT=OFF -DBLEND2D_TEST=OFF -DBLEND2D_NO_INSTALL=ON
+	cmake --build "$BLEND2D_DIR/build-ffpng" --parallel "${BUILD_JOBS:-4}"
+	set -- -DFFPNG_BENCH_BLEND2D -DBL_STATIC -I"$BLEND2D_DIR"
+fi
+
 # Reference decoder: ffpng front-end + libdeflate inflate (includes ffpng.h, so
 # same DECFLAGS). Built alongside ffpng to isolate the inflate engine.
 cc $DECFLAGS -c ldpng.c -o ldpng.o
-cc $DECFLAGS -D_POSIX_C_SOURCE=200809L -c bench.c -o bench.o
+cc $DECFLAGS "$@" -D_POSIX_C_SOURCE=200809L -c bench.c -o bench.o
+set --
+if [ -n "${BLEND2D_DIR:-}" ]; then
+	set -- "$BLEND2D_DIR/build-ffpng/libblend2d.a" -lstdc++
+fi
+
 cc -no-pie -Wl,--gc-sections -o bench bench.o ldpng.o \
 	ext/shim/target/release/libimagepng_shim.a \
-	-lpng -lz -lm -lpthread -ldl -ldeflate -lspng
+	"$@" -lpng -lz -lm -lpthread -ldl -ldeflate -lspng

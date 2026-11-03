@@ -25,6 +25,10 @@
 #include <png.h>
 #include <spng.h>
 
+#ifdef FFPNG_BENCH_BLEND2D
+#include <blend2d/blend2d.h>
+#endif
+
 #define FFPNG_IMPLEMENTATION
 #include "ffpng.h"
 #undef FFPNG_IMPLEMENTATION
@@ -47,6 +51,10 @@ struct decode_result {
 	uint32_t height;
 	uint8_t channels;	// 1=gray 2=gray+a 3=rgb 4=rgba, post-EXPAND/STRIP_16
 	size_t alloc_len;	// for decoders that need the length to free (the Rust shim)
+#ifdef FFPNG_BENCH_BLEND2D
+	BLImageCore blend2d_image;
+	BLImageData blend2d_data;
+#endif
 };
 
 struct decoder {
@@ -81,6 +89,10 @@ static char *cfg_only = 0;			// run only these comma-separated decoder names, or
 static char **paths = 0;
 static uint32_t path_count = 0;
 static uint32_t path_cap = 0;
+
+#ifdef FFPNG_BENCH_BLEND2D
+static BLRgba32 blend2d_gray_palette[256];
+#endif
 
 // [=]===^=[ now_ns ]==========================================================[=]
 static uint64_t now_ns(void) {
@@ -387,12 +399,115 @@ static void spng_free(struct decode_result *r) {
 	free(r->pixels);
 }
 
+#ifdef FFPNG_BENCH_BLEND2D
+// [=]===^=[ ffpng_prgb_decode ]===============================================[=]
+static int ffpng_prgb_decode(uint8_t *data, size_t len, struct decode_result *out) {
+	if(ffpng_decode(data, len, out) == 0) {
+		BLPixelConverterCore converter;
+		BLFormatInfo source = { .depth = out->channels * 8 };
+
+		if(out->channels == 1) {
+			source.flags = BL_FORMAT_FLAG_RGBA | BL_FORMAT_FLAG_INDEXED;
+			source.palette = blend2d_gray_palette;
+
+		} else {
+			source.flags = out->channels == 2 ? BL_FORMAT_FLAG_LUMA : out->channels == 3 ? BL_FORMAT_FLAG_RGB : BL_FORMAT_FLAG_RGBA;
+			source.r_size = source.g_size = source.b_size = 8;
+			source.r_shift = 0;
+			source.g_shift = out->channels == 2 ? 0 : 8;
+			source.b_shift = out->channels == 2 ? 0 : 16;
+			source.a_size = out->channels == 3 ? 0 : 8;
+			source.a_shift = out->channels == 2 ? 8 : out->channels == 3 ? 0 : 24;
+
+		}
+
+		bl_pixel_converter_init(&converter);
+
+		if(bl_pixel_converter_create(&converter, &bl_format_info[BL_FORMAT_PRGB32], &source, BL_PIXEL_CONVERTER_CREATE_FLAG_DONT_COPY_PALETTE) == BL_SUCCESS) {
+			uint8_t *pixels = out->channels == 4 ? out->pixels : malloc((size_t)out->width * out->height * 4);
+
+			if(pixels) {
+				if(bl_pixel_converter_convert(&converter, pixels, (intptr_t)out->width * 4, out->pixels, (intptr_t)out->width * out->channels, out->width, out->height, 0) == BL_SUCCESS) {
+					if(out->channels != 4) {
+						free(out->pixels);
+
+					}
+
+					bl_pixel_converter_destroy(&converter);
+					out->pixels = pixels;
+					out->channels = 4;
+					out->blend2d_data.stride = (intptr_t)out->width * 4;
+					out->blend2d_data.format = BL_FORMAT_PRGB32;
+					return 0;
+
+				} else {
+					fprintf(stderr, "ffpng-prgb: cannot convert pixels\n");
+				}
+
+				if(out->channels != 4) {
+					free(pixels);
+
+				}
+			} else {
+				fprintf(stderr, "ffpng-prgb: cannot allocate pixels\n");
+			}
+		} else {
+			fprintf(stderr, "ffpng-prgb: cannot create pixel converter\n");
+		}
+
+		bl_pixel_converter_destroy(&converter);
+		free(out->pixels);
+
+	} else {
+		fprintf(stderr, "ffpng-prgb: cannot decode PNG\n");
+	}
+
+	return 1;
+
+}
+
+// [=]===^=[ blend2d_decode ]==================================================[=]
+static int blend2d_decode(uint8_t *data, size_t len, struct decode_result *out) {
+	bl_image_init(&out->blend2d_image);
+
+	if(bl_image_read_from_data(&out->blend2d_image, data, len, 0) == BL_SUCCESS) {
+		if(bl_image_get_data(&out->blend2d_image, &out->blend2d_data) == BL_SUCCESS) {
+			out->pixels = out->blend2d_data.pixel_data;
+			out->width = (uint32_t)out->blend2d_data.size.w;
+			out->height = (uint32_t)out->blend2d_data.size.h;
+			out->channels = 4;
+			return 0;
+
+		} else {
+			fprintf(stderr, "blend2d: cannot access decoded image\n");
+		}
+
+	} else {
+		fprintf(stderr, "blend2d: cannot decode PNG\n");
+	}
+
+	bl_image_destroy(&out->blend2d_image);
+	return 1;
+
+}
+
+// [=]===^=[ blend2d_free ]====================================================[=]
+static void blend2d_free(struct decode_result *r) {
+	bl_image_destroy(&r->blend2d_image);
+
+}
+#endif
+
 // [=]===^=[ decoders ]========================================================[=]
 // The first decoder is the correctness oracle; image-png defines the EXPAND
 // output we must reproduce.
 static struct decoder decoders[] = {
 	{ .name = "image-png", .decode = imagepng_dec, .free_pixels = imagepng_free_result },
 	{ .name = "ffpng", .decode = ffpng_decode, .free_pixels = ffpng_free },
+#ifdef FFPNG_BENCH_BLEND2D
+	{ .name = "ffpng-prgb", .decode = ffpng_prgb_decode, .free_pixels = ffpng_free },
+	{ .name = "blend2d", .decode = blend2d_decode, .free_pixels = blend2d_free },
+#endif
 	{ .name = "ldpng", .decode = ldpng_dec, .free_pixels = ffpng_free },
 	{ .name = "libspng", .decode = spng_dec, .free_pixels = spng_free },
 	{ .name = "stb_image", .decode = stb_decode, .free_pixels = stb_free },
@@ -489,10 +604,36 @@ static void bench_image(char *path, uint8_t *data, size_t len, uint32_t w, uint3
 			continue;
 		}
 		int ok = chk.width == w && chk.height == h;
+
 		if(ok) {
-			to_rgba8(chk.pixels, w, h, chk.channels, cand_rgba);
-			ok = memcmp(cand_rgba, ref_rgba, expect) == 0;
+#ifdef FFPNG_BENCH_BLEND2D
+			if(dec->decode == blend2d_decode || dec->decode == ffpng_prgb_decode) {
+				ok = chk.blend2d_data.format == BL_FORMAT_PRGB32 || chk.blend2d_data.format == BL_FORMAT_XRGB32;
+
+				for(uint32_t y = 0; y < h && ok; ++y) {
+					uint8_t *row = chk.pixels + (intptr_t)y * chk.blend2d_data.stride;
+					uint8_t *ref_row = ref_rgba + (size_t)y * w * 4;
+
+					for(uint32_t x = 0; x < w && ok; ++x) {
+						uint32_t a = ref_row[x * 4 + 3];
+						uint32_t r = ((ref_row[x * 4 + 0] * a + 128) * 257) >> 16;
+						uint32_t g = ((ref_row[x * 4 + 1] * a + 128) * 257) >> 16;
+						uint32_t b = ((ref_row[x * 4 + 2] * a + 128) * 257) >> 16;
+
+						ok = row[x * 4 + 0] == b && row[x * 4 + 1] == g && row[x * 4 + 2] == r && row[x * 4 + 3] == a;
+
+					}
+				}
+			} else {
+#endif
+				to_rgba8(chk.pixels, w, h, chk.channels, cand_rgba);
+				ok = memcmp(cand_rgba, ref_rgba, expect) == 0;
+
+#ifdef FFPNG_BENCH_BLEND2D
+			}
+#endif
 		}
+
 		dec->free_pixels(&chk);
 		if(!ok) {
 			printf("  %-10s MISMATCH %s\n", dec->name, path);
@@ -576,6 +717,20 @@ int main(int argc, char **argv) {
 		printf("usage: bench [options] <corpus_dir>\n");
 		return 1;
 	}
+
+#ifdef FFPNG_BENCH_BLEND2D
+	BLRuntimeBuildInfo blend2d_build;
+	BLRuntimeSystemInfo blend2d_system;
+
+	bl_runtime_query_info(BL_RUNTIME_INFO_TYPE_BUILD, &blend2d_build);
+	bl_runtime_query_info(BL_RUNTIME_INFO_TYPE_SYSTEM, &blend2d_system);
+	printf("blend2d: %u.%u.%u, %s, built features 0x%x, host features 0x%x\n", blend2d_build.major_version, blend2d_build.minor_version, blend2d_build.patch_version, blend2d_build.compiler_info, blend2d_build.supported_cpu_features, blend2d_system.cpu_features);
+
+	for(uint32_t i = 0; i < 256; ++i) {
+		blend2d_gray_palette[i].value = 0xff000000u | i * 0x010101u;
+
+	}
+#endif
 
 	collect_paths(dir);
 	qsort(paths, path_count, sizeof(char *), cmp_str);
