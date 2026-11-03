@@ -57,9 +57,16 @@ keeping writes within the allocated buffer.
 
 ## PNG filters
 
-Up is a 32-byte AVX2 vertical add. Sub and Average retain the left-pixel
+Up is a 32-byte AVX2 vertical add. Average retains the left-pixel
 recurrence while operating on channels in parallel. Average uses
 `avg_epu8(a,b) - ((a^b)&1)` to obtain the required floor without widening.
+
+RGB/RGBA Sub computes prefix sums for four pixels in parallel. RGB uses byte
+shifts of three and six; RGBA uses four and eight. These sums are independent
+of the preceding group. The final addition supplies that group's last pixel
+to all four new pixels, keeping the prefix scan off the feedback chain.
+RGBA stores 16 bytes; RGB stores exactly 12 and stops its 16-byte loads before
+the row boundary. Short rows and remaining pixels use the per-pixel tail.
 
 RGB and RGBA Paeth process four pixels per group. With `a` the reconstructed
 left pixel, `b` the pixel above, and `c` the pixel above-left, the predictor

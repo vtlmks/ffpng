@@ -1168,35 +1168,75 @@ static void paeth_simd_bpp3(uint8_t *cur, uint8_t *prev, size_t n) {
 
 // [=]===^=[ sub_simd_bpp4 ]===================================================[=]
 static void sub_simd_bpp4(uint8_t *cur, size_t n) {
+	__m128i repeat = _mm_setr_epi8(12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15);
 	__m128i a = _mm_setzero_si128();
-	for(size_t i = 0; i < n; i += 4) {
-		int ct;
-		memcpy(&ct, cur + i, 4);
-		__m128i res = _mm_add_epi8(_mm_cvtsi32_si128(ct), a);
-		int rt = _mm_cvtsi128_si32(res);
-		memcpy(cur + i, &rt, 4);
-		a = res;
+	size_t i = 0;
+
+	for(; i + 16 <= n; i += 16) {
+		__m128i filtered = _mm_loadu_si128((__m128i *)(cur + i));
+		__m128i sums = _mm_add_epi8(filtered, _mm_slli_si128(filtered, 4));
+
+		sums = _mm_add_epi8(sums, _mm_slli_si128(sums, 8));
+		a = _mm_add_epi8(sums, _mm_shuffle_epi8(a, repeat));
+		_mm_storeu_si128((__m128i *)(cur + i), a);
+
+	}
+
+	a = _mm_srli_si128(a, 12);
+
+	for(; i < n; i += 4) {
+		uint32_t filtered;
+
+		memcpy(&filtered, cur + i, 4);
+		a = _mm_add_epi8(_mm_cvtsi32_si128(filtered), a);
+		uint32_t decoded = (uint32_t)_mm_cvtsi128_si32(a);
+
+		memcpy(cur + i, &decoded, 4);
+
 	}
 }
 
 // [=]===^=[ sub_simd_bpp3 ]===================================================[=]
 static void sub_simd_bpp3(uint8_t *cur, size_t n) {
+	__m128i repeat = _mm_setr_epi8(9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 9, 10, 11, 9);
 	__m128i a = _mm_setzero_si128();
 	size_t i = 0;
-	for(; i + 4 <= n; i += 3) {
-		int ct;
-		memcpy(&ct, cur + i, 4);
-		__m128i res = _mm_add_epi8(_mm_cvtsi32_si128(ct), a);
-		uint16_t lo = (uint16_t)_mm_extract_epi16(res, 0);
-		memcpy(cur + i, &lo, 2);
-		cur[i + 2] = (uint8_t)_mm_extract_epi8(res, 2);
-		a = res;
+
+	for(; i + 16 <= n; i += 12) {
+		__m128i filtered = _mm_loadu_si128((__m128i *)(cur + i));
+		__m128i sums = _mm_add_epi8(filtered, _mm_slli_si128(filtered, 3));
+
+		sums = _mm_add_epi8(sums, _mm_slli_si128(sums, 6));
+		a = _mm_add_epi8(sums, _mm_shuffle_epi8(a, repeat));
+		uint32_t tail = (uint32_t)_mm_extract_epi32(a, 2);
+
+		_mm_storel_epi64((__m128i *)(cur + i), a);
+		memcpy(cur + i + 8, &tail, 4);
+
 	}
+
+	a = _mm_srli_si128(a, 9);
+
+	for(; i + 4 <= n; i += 3) {
+		uint32_t filtered;
+
+		memcpy(&filtered, cur + i, 4);
+		a = _mm_add_epi8(_mm_cvtsi32_si128(filtered), a);
+		uint16_t lo = (uint16_t)_mm_extract_epi16(a, 0);
+
+		memcpy(cur + i, &lo, 2);
+		cur[i + 2] = (uint8_t)_mm_extract_epi8(a, 2);
+
+	}
+
 	if(i < 3) {
 		i = 3;
+
 	}
+
 	for(; i < n; ++i) {
 		cur[i] = (uint8_t)(cur[i] + cur[i - 3]);
+
 	}
 }
 

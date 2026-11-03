@@ -13,13 +13,13 @@ belongs to the CCD with 32 MiB of L3 cache.
 | Setting | Value |
 |---------|-------|
 | Corpus | QOI benchmark suite, 2,848 PNGs in 13 categories |
-| ffpng | Current header with the four-pixel Paeth implementation |
+| ffpng | Current header with four-pixel Sub and Paeth implementations |
 | C compiler | GCC 16.2.1 20260810 |
 | Rust compiler | 1.98.0-nightly (`c1b22f44c`, 2026-06-17) |
 | image-png | Unmodified 0.18.1, submodule commit `4ab5484` |
 | Rust configuration | `unstable` portable SIMD, `target-cpu=x86-64-v3`, release optimization, LTO, one codegen unit |
 | Timing budget | 50 ms per decoder per image; minimum 5, maximum 2,000 iterations |
-| Result | ffpng 397.5 MP/s; image-png 292.3 MP/s; ratio 1.360 |
+| Result | ffpng 399.9 MP/s; image-png 291.6 MP/s; ratio 1.371 |
 | Correctness | 2,848 passed and zero failed for each decoder |
 
 The checked-in [build script](build.sh) compiles the C decoder with
@@ -46,6 +46,32 @@ time. Category and overall throughput are geometric means of those per-image
 values; the overall mean weights images equally, rather than weighting the 13
 categories equally. The reported ratio is the geometric mean of per-image
 throughput ratios. Minimum times are also recorded but do not form the tables.
+
+## Photo-category cost breakdown
+
+The decoder with four-pixel Sub and Paeth was measured on all 169 images in
+the three photo categories below, using the same boost-disabled Ryzen 9 9950X3D
+and GCC flags.
+Each image received three warm-ups and 16 measured decodes. All images matched
+the image-png oracle. Serialized TSC reads measured stage intervals; the
+instrumented build ran 1.9% to 2.6% slower than the uninstrumented driver.
+
+The percentages are shares of summed decode ticks within each category.
+Inflate excludes the separately counted Huffman setup, and streamed filter and
+expansion intervals are subtracted from its inclusive interval. Output cleanup
+and file loading are outside the counted decode intervals.
+
+| Category | Inflate | Huffman setup | Filters | CRC | Expansion | Other |
+|----------|--------:|--------------:|--------:|----:|----------:|------:|
+| photo_tecnick | 78.2% | 6.7% | 9.7% | 2.6% | 1.0% | 1.8% |
+| photo_wikipedia | 61.7% | 3.8% | 31.0% | 1.7% | 0.7% | 1.1% |
+| textures_photo | 58.8% | 6.5% | 30.9% | 1.9% | 0.7% | 1.2% |
+
+Every Tecnick row uses Sub; its share fell from 14.9% before batching to 9.7%.
+Wikipedia filtering costs are dominated by Paeth and Average, accounting for
+16.8% and 13.7% of total decode ticks respectively. Photographic textures spend
+16.9% in Average and 14.0% in Paeth. Inflate is the largest component in all
+three sets, while filtering remains a substantial secondary cost.
 
 ## Reproduce
 
@@ -86,8 +112,8 @@ its defaults are `image-png` and `ffpng`.
 
 ## Blend2D comparison
 
-A separate boost-disabled Ryzen 9 9950X3D run compared the current Paeth
-implementation with Blend2D v0.21.3. It used GCC 16.2.1, the project's C flags,
+A separate boost-disabled Ryzen 9 9950X3D run compared the four-pixel Paeth
+implementation, before Sub batching, with Blend2D v0.21.3. It used GCC 16.2.1, the project's C flags,
 and a 10 ms budget with 5 to 2,000 iterations per image. Values are geometric
 means of per-image median MP/s.
 
@@ -131,6 +157,30 @@ BLEND2D_DIR=/tmp/blend2d-bench ./build.sh
 python3 analyze.py blend2d.csv blend2d ffpng
 ```
 
+## Sub before and after
+
+RGB/RGBA Sub now computes four pixels' prefix sums independently before adding
+the preceding group's carry. The comparison reuses the existing decoder and
+benchmark harness, changing only these two kernels. It uses the same
+boost-disabled Ryzen 9 9950X3D, GCC 16.2.1, and project build flags.
+
+Both versions run in one process with alternating per-image decoder order,
+10 ms per decoder per image, and 5 to 2,000 iterations. The second full-corpus
+run reverses the starting order in the same executable. Values are geometric
+means of per-image median MP/s.
+
+| Workload | Images | Before MP/s | After MP/s | Gain | Reversed-order gain |
+|----------|-------:|------------:|-----------:|-----:|--------------------:|
+| Full corpus | 2848 | 396.8 | 398.9 | +0.51% | +0.31% |
+| Tecnick photographs | 100 | 247.2 | 263.7 | +6.68% | +6.64% |
+| 512px icons | 213 | 606.7 | 617.2 | +1.72% | +1.46% |
+| textures_pk | 1002 | 528.5 | 527.3 | -0.24% | -0.93% |
+
+Both versions matched the image-png oracle on all 2,848 images in both runs.
+The kernels passed 65,792 row/alignment cases and 514 guard-page cases under
+ASan/UBSan. RGB stores 12 bytes per bulk group and retains the bounded per-pixel
+tail; RGBA stores 16 bytes. The remaining Huffman implementation is unchanged.
+
 ## Paeth before and after
 
 The change replaces the earlier per-pixel RGB/RGBA Paeth loop with a
@@ -166,6 +216,8 @@ measured 406.8 MP/s, 6.7% above that initial grouped loop. Sharing loads and
 stores alone did not account for the gain; feedback scheduling mattered.
 
 ## Instructions and IPC
+
+These counter collections measure the Paeth change, before Sub batching.
 
 Grouped per-thread `perf_event_open` events counted user-mode retired
 instructions and cycles simultaneously. CPU boost was disabled, and enabled

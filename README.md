@@ -1,7 +1,7 @@
 # ffpng
 
 ffpng is a single-header C99 PNG decoder for x86-64, distributed as **[ffpng.h](ffpng.h)**.
-On the 2,848-image QOI corpus, it decodes **36.0% faster** than unmodified
+On the 2,848-image QOI corpus, it decodes **37.1% faster** than unmodified
 image-rs/image-png 0.18.1 by geometric mean on a **Ryzen 9 9950X3D with boost off**.
 It leads in all 13 categories.
 
@@ -13,20 +13,20 @@ throughput; ratio is ffpng / image-png. Each image has equal weight.
 
 | Category | ffpng MP/s | image-png MP/s | Ratio | Images |
 |----------|-----------:|---------------:|------:|-------:|
-| photo_tecnick | 245.9 | 234.3 | 1.049 | 100 |
-| textures_photo | 166.3 | 149.8 | 1.110 | 20 |
-| photo_wikipedia | 177.3 | 157.7 | 1.124 | 49 |
-| photo_kodak | 175.0 | 149.4 | 1.172 | 24 |
-| textures_plants | 293.3 | 226.6 | 1.294 | 60 |
-| textures_pk02 | 208.4 | 159.0 | 1.310 | 235 |
-| pngimg | 373.8 | 280.7 | 1.332 | 187 |
-| textures_pk | 527.2 | 387.9 | 1.359 | 1002 |
-| textures_pk01 | 262.1 | 191.4 | 1.370 | 113 |
-| screenshot_game | 407.7 | 291.4 | 1.399 | 618 |
-| icon_64 | 314.5 | 224.7 | 1.400 | 213 |
-| icon_512 | 618.8 | 395.3 | 1.565 | 213 |
-| screenshot_web | 835.5 | 443.2 | 1.885 | 14 |
-| **Overall** | **397.5** | **292.3** | **1.360** | **2848** |
+| textures_photo | 165.6 | 148.3 | 1.116 | 20 |
+| photo_tecnick | 262.7 | 234.6 | 1.120 | 100 |
+| photo_wikipedia | 178.4 | 157.3 | 1.134 | 49 |
+| photo_kodak | 178.4 | 148.3 | 1.203 | 24 |
+| textures_plants | 294.6 | 224.9 | 1.310 | 60 |
+| textures_pk02 | 209.0 | 157.1 | 1.331 | 235 |
+| pngimg | 377.2 | 280.6 | 1.344 | 187 |
+| textures_pk | 526.3 | 387.2 | 1.359 | 1002 |
+| textures_pk01 | 265.0 | 190.3 | 1.392 | 113 |
+| screenshot_game | 409.9 | 291.2 | 1.408 | 618 |
+| icon_64 | 317.0 | 224.3 | 1.413 | 213 |
+| icon_512 | 627.1 | 396.2 | 1.583 | 213 |
+| screenshot_web | 811.1 | 442.8 | 1.832 | 14 |
+| **Overall** | **399.9** | **291.6** | **1.371** | **2848** |
 
 **Correctness:** both decoders passed all 2,848 images, with ffpng's output
 matching the image-png oracle byte for byte after conversion to canonical RGBA8.
@@ -98,7 +98,8 @@ Inflate uses separate paths for small and large streams. Large streams use
 combined Huffman entries, paired literals, and shifted bit windows that shorten
 the dependent lookup chain. Match copies select their width by distance.
 
-SIMD filters process channels in parallel. RGB/RGBA Paeth groups four pixels,
+SIMD filters process channels in parallel. Sub computes four pixels' prefix sums
+before adding the preceding group's carry. RGB/RGBA Paeth groups four pixels,
 shares packing and stores, and keeps independent shifts off the left-pixel
 feedback chain. CRC-32 folds four independent accumulators with PCLMULQDQ.
 
