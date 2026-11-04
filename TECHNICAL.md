@@ -50,10 +50,15 @@ throughput of otherwise unchanged decoding code.
 ## Match copying
 
 Copy width depends on match distance: AVX2 for distances of at least 32 bytes,
-SSE for at least 16, eight-byte propagation for shorter matches, and `memset`
-for distance one. Periods of two through seven bytes use overlapping word
-stores. A 32-byte allocation pad permits the unconditional final stores while
-keeping writes within the allocated buffer.
+SSE for at least 16, eight-byte propagation for distances eight through fifteen,
+and `memset` for distance one.
+
+At distances two through seven, matches of at least 32 bytes build a repeating
+AVX2 pattern once. Each store advances by the largest multiple of the distance
+that fits in 32 bytes: 28, 30, or 32 bytes. Overlapping stores preserve the
+repeat phase and reuse the register instead of loading from the preceding
+store. Shorter matches retain overlapping word propagation. A 32-byte
+allocation pad keeps the final stores within the allocated buffer.
 
 ## PNG filters
 

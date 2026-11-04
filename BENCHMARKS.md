@@ -13,13 +13,13 @@ belongs to the CCD with 32 MiB of L3 cache.
 | Setting | Value |
 |---------|-------|
 | Corpus | QOI benchmark suite, 2,848 PNGs in 13 categories |
-| ffpng | Current header with four-pixel Sub and Paeth implementations |
+| ffpng | Four-pixel Sub/Paeth filters and AVX2 patterns for short match distances |
 | C compiler | GCC 16.2.1 20260810 |
 | Rust compiler | 1.98.0-nightly (`c1b22f44c`, 2026-06-17) |
 | image-png | Unmodified 0.18.1, submodule commit `4ab5484` |
 | Rust configuration | `unstable` portable SIMD, `target-cpu=x86-64-v3`, release optimization, LTO, one codegen unit |
 | Timing budget | 50 ms per decoder per image; minimum 5, maximum 2,000 iterations |
-| Result | ffpng 398.4 MP/s; image-png 291.5 MP/s; ratio 1.367 |
+| Result | ffpng 401.9 MP/s; image-png 293.9 MP/s; ratio 1.367 |
 | Correctness | 2,848 passed and zero failed for each decoder |
 
 The checked-in [build script](build.sh) compiles the C decoder with
@@ -46,6 +46,42 @@ time. Category and overall throughput are geometric means of those per-image
 values; the overall mean weights images equally, rather than weighting the 13
 categories equally. The reported ratio is the geometric mean of per-image
 throughput ratios. Minimum times are also recorded but do not form the tables.
+
+## Match copying before and after
+
+Long DEFLATE matches at distances two through seven now build a repeating
+AVX2 pattern once and store it in groups, advancing by a multiple of the
+distance. This replaces repeated loads from overlapping word stores.
+
+The comparison against `4f474c8` used one decoder body and callback for both
+paths, keeping code addresses and scratch storage fixed. An experimental
+switch was selected outside timing and read only on qualifying long matches;
+both modes included its overhead. Per-image order alternated, and the second
+full run reversed it. Both used GCC 16.2.1, the project's `x86-64-v3` flags,
+the boost-disabled Ryzen 9 9950X3D, and 10 ms per decoder per image with
+5 to 2,000 iterations. Values are geometric means of per-image median MP/s.
+
+| Workload | Images | Before MP/s | After MP/s | Gain | Reversed-order gain |
+|----------|-------:|------------:|-----------:|-----:|--------------------:|
+| Full corpus | 2848 | 393.4 | 394.4 | +0.25% | +0.30% |
+| Game screenshots | 618 | 408.7 | 412.1 | +0.84% | +0.79% |
+| Web screenshots | 14 | 829.4 | 946.3 | +14.09% | +13.39% |
+
+Separate standard builds measured 394.2 to 400.4 MP/s and 393.6 to 399.3 MP/s
+overall, gains of 1.57% and 1.45%. Those results include effects from code
+generation and layout: `textures_pk` gained 2.76% to 3.08% despite containing
+no qualifying long matches. The fixed-code comparison above isolates the
+effect of the new copy loop. All 2,848 images matched image-png in every full run.
+
+The kernel passed 196,608 copy/alignment cases and 3,072 leading/trailing
+guard-page cases under ASan/UBSan. The checked-in test covers distances two
+through seven, lengths three through 258, all 32 alignment offsets, four
+input patterns, and the allocation padding:
+
+```sh
+cc -std=c99 -O2 -Wall -Wextra -march=x86-64-v3 -mpclmul -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer tests/match_copy.c -o match_copy
+./match_copy
+```
 
 ## Photo-category cost breakdown
 

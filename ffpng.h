@@ -190,6 +190,17 @@ static uint32_t ffpng__crc_table[256] = {
 static _Thread_local uint8_t *ffpng__raw_scratch;
 static _Thread_local size_t ffpng__raw_scratch_cap;
 
+static uint8_t ffpng__repeat_shuffle[6][32] = {
+	{ 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 },
+	{ 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1 },
+	{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 },
+	{ 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1 },
+	{ 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1 },
+	{ 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3 }
+};
+
+static uint8_t ffpng__repeat_step[6] = { 32, 30, 32, 30, 30, 28 };
+
 // [=]===^=[ ffpng__raw_grow ]========================================================[=]
 static uint8_t *ffpng__raw_grow(size_t n) {
 	if(n > ffpng__raw_scratch_cap) {
@@ -847,6 +858,17 @@ static inline void ffpng__copy_match(uint8_t *out, size_t pos, size_t distance, 
 
 	} else if(distance == 1) {
 		memset(dst, src[0], length);
+
+	} else if(length >= 32) {
+		__m128i seed = _mm_loadl_epi64((__m128i *)src);
+		__m256i pattern = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(seed), _mm256_loadu_si256((__m256i *)ffpng__repeat_shuffle[distance - 2]));
+		size_t step = ffpng__repeat_step[distance - 2];
+
+		do {
+			_mm256_storeu_si256((__m256i *)dst, pattern);
+			dst += step;
+
+		} while(dst < end);
 
 	} else {
 		// Overlapping word stores propagate periods of two through seven bytes; COPY_PAD contains temporary slop.

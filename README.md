@@ -13,20 +13,20 @@ throughput; ratio is ffpng / image-png. Each image has equal weight.
 
 | Category | ffpng MP/s | image-png MP/s | Ratio | Images |
 |----------|-----------:|---------------:|------:|-------:|
-| textures_photo | 165.9 | 148.8 | 1.114 | 20 |
-| photo_tecnick | 264.5 | 234.0 | 1.130 | 100 |
-| photo_wikipedia | 178.1 | 156.9 | 1.136 | 49 |
-| photo_kodak | 178.5 | 148.1 | 1.205 | 24 |
-| textures_plants | 295.2 | 224.5 | 1.315 | 60 |
-| textures_pk02 | 209.0 | 157.7 | 1.325 | 235 |
-| pngimg | 376.9 | 280.7 | 1.343 | 187 |
-| textures_pk | 520.6 | 386.1 | 1.348 | 1002 |
-| textures_pk01 | 264.7 | 191.3 | 1.384 | 113 |
-| screenshot_game | 409.6 | 291.6 | 1.405 | 618 |
-| icon_64 | 317.6 | 224.2 | 1.416 | 213 |
-| icon_512 | 626.1 | 394.4 | 1.587 | 213 |
-| screenshot_web | 832.7 | 444.8 | 1.872 | 14 |
-| **Overall** | **398.4** | **291.5** | **1.367** | **2848** |
+| textures_photo | 166.2 | 149.9 | 1.109 | 20 |
+| photo_wikipedia | 178.2 | 158.3 | 1.125 | 49 |
+| photo_tecnick | 264.6 | 235.0 | 1.126 | 100 |
+| photo_kodak | 178.2 | 150.5 | 1.185 | 24 |
+| textures_plants | 296.2 | 227.5 | 1.302 | 60 |
+| textures_pk02 | 210.0 | 159.7 | 1.315 | 235 |
+| pngimg | 381.1 | 283.2 | 1.345 | 187 |
+| textures_pk | 525.7 | 389.1 | 1.351 | 1002 |
+| textures_pk01 | 264.4 | 193.4 | 1.367 | 113 |
+| icon_64 | 317.7 | 225.2 | 1.410 | 213 |
+| screenshot_game | 415.7 | 294.2 | 1.413 | 618 |
+| icon_512 | 627.0 | 397.9 | 1.576 | 213 |
+| screenshot_web | 953.9 | 450.2 | 2.119 | 14 |
+| **Overall** | **401.9** | **293.9** | **1.367** | **2848** |
 
 **Correctness:** both decoders passed all 2,848 images, with ffpng's output
 matching the image-png oracle byte for byte after conversion to canonical RGBA8.
@@ -100,7 +100,8 @@ Define all three macros before the implementation:
 
 Inflate uses separate paths for small and large streams. Large streams use
 combined Huffman entries, paired literals, and shifted bit windows that shorten
-the dependent lookup chain. Match copies select their width by distance.
+the dependent lookup chain. Match copies select their width by distance;
+long matches at distances two through seven use repeating AVX2 patterns.
 
 SIMD filters process channels in parallel. Sub computes four pixels' prefix sums
 before adding the preceding group's carry. RGB/RGBA Paeth groups four pixels,
