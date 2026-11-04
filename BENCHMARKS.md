@@ -6,7 +6,7 @@ Implementation details are in [TECHNICAL.md](TECHNICAL.md).
 
 ## Current image-png comparison
 
-Measured 2026-11-03 on a Ryzen 9 9950X3D with CPU boost disabled, using one
+Measured 2026-11-04 on a Ryzen 9 9950X3D with CPU boost disabled, using one
 thread with explicit affinity and real-time scheduling. The measured core
 belongs to the CCD with 32 MiB of L3 cache.
 
@@ -19,7 +19,7 @@ belongs to the CCD with 32 MiB of L3 cache.
 | image-png | Unmodified 0.18.1, submodule commit `4ab5484` |
 | Rust configuration | `unstable` portable SIMD, `target-cpu=x86-64-v3`, release optimization, LTO, one codegen unit |
 | Timing budget | 50 ms per decoder per image; minimum 5, maximum 2,000 iterations |
-| Result | ffpng 399.9 MP/s; image-png 291.6 MP/s; ratio 1.371 |
+| Result | ffpng 398.4 MP/s; image-png 291.5 MP/s; ratio 1.367 |
 | Correctness | 2,848 passed and zero failed for each decoder |
 
 The checked-in [build script](build.sh) compiles the C decoder with
@@ -49,9 +49,9 @@ throughput ratios. Minimum times are also recorded but do not form the tables.
 
 ## Photo-category cost breakdown
 
-The decoder with four-pixel Sub and Paeth was measured on all 169 images in
-the three photo categories below, using the same boost-disabled Ryzen 9 9950X3D
-and GCC flags.
+The decoder at `e7ab6c3`, with four-pixel Sub and Paeth, was measured on all
+169 images in the three photo categories below, using the same boost-disabled
+Ryzen 9 9950X3D and GCC flags.
 Each image received three warm-ups and 16 measured decodes. All images matched
 the image-png oracle. Serialized TSC reads measured stage intervals; the
 instrumented build ran 1.9% to 2.6% slower than the uninstrumented driver.
@@ -155,6 +155,72 @@ curl -fL https://codeload.github.com/asmjit/asmjit/tar.gz/104a10ea4dbf3d02152e49
 BLEND2D_DIR=/tmp/blend2d-bench ./build.sh
 ./bench --decoder ffpng,ffpng-prgb,blend2d --min-time-ms 10 --csv blend2d.csv images
 python3 analyze.py blend2d.csv blend2d ffpng
+```
+
+## Rejected Average batching
+
+A four-pixel RGB/RGBA Average candidate prepared `above + 2*filtered` in
+16-bit lanes, then reconstructed each pixel as `((left + prepared) >> 1) & 255`.
+It shared loads, widening, packing, and stores across each group. Paired tests
+against `e7ab6c3` in one executable gained 0.22% overall in both decoder orders,
+1.68% to 1.74% on Wikipedia photographs, and 1.48% to 1.52% on photographic
+textures. Those gains did not carry over to the standard build.
+
+Separate executables built by the existing `build.sh` measured the following
+full-corpus geometric means. The first pass ran the original, a correctness-only
+conditional-tail fix, and the Average candidate; the second reversed that order.
+Each build also ran image-png as a reference. All used GCC 16.2.1, the project's
+`x86-64-v3` flags, a boost-disabled Ryzen 9 9950X3D, and a 10 ms budget with
+5 to 2,000 iterations per decoder per image.
+
+| Implementation | First pass MP/s | Reverse pass MP/s | First ffpng/image-png ratio | Reverse ratio |
+|----------------|----------------:|------------------:|---------------------------:|--------------:|
+| Original | 397.5 | 398.0 | 1.365 | 1.366 |
+| Conditional RGB tail fix | 393.3 | 392.6 | 1.342 | 1.341 |
+| Four-pixel Average candidate | 393.5 | 393.3 | 1.347 | 1.347 |
+
+The Average candidate was rejected. The retained correctness fix instead
+extracts the left predictor from the existing SIMD state. Two subsequent
+standard-build checks measured 394.8 and 398.2 MP/s, with image-png ratios of
+1.356 and 1.365. The current 50 ms result is reported above. Every version
+matched image-png on all 2,848 corpus images in every full run; the original
+failed the separate one-pixel RGB fixture below.
+
+The experimental Average kernels passed all 16,777,216 byte-valued predictor
+triples, 65,792 row/alignment cases, and 1,028 leading/trailing guard-page cases
+under ASan/UBSan. A one-pixel version of the same algebra lost 3.19% on Wikipedia
+photographs and 4.06% on photographic textures and was also rejected.
+
+### RGB Average row-boundary regression
+
+Source review found that the previous RGB Average tail read `cur[i - 3]` for
+`i < 3` on a one-pixel row. The left predictor must be zero there. This read
+used bytes before the current row and produced incorrect pixel values.
+
+The generated [1x2 RGB8 fixture](tests/rgb_width1_average.png) reproduced the
+mismatch against image-png after the issue was identified in the source. Its
+first row uses filter None and contains `(40, 80, 120)`; its second uses Average
+and should decode to `(70, 110, 150)`. The retained fix extracts the last
+reconstructed pixel from the existing SIMD register. Its zero initialization
+provides the first pixel's zero predictor; no per-byte boundary guard is needed.
+The corrected decoder matches image-png on this fixture and passed 32,896 RGB
+row/alignment cases and 514 leading/trailing guard-page cases under ASan/UBSan.
+
+The fixture is separate from the QOI performance corpus. Run its oracle check
+with the existing harness:
+
+```sh
+./bench --decoder ffpng --min-time-ms 0 --min-iters 1 --max-iters 1 tests
+```
+
+The expected result is one passed image and zero failures. The header integration
+test deliberately defines otherwise conflicting function names, globals, struct
+tags, and macros, includes the implementation twice, and checks the public API
+against the same six expected pixel bytes:
+
+```sh
+cc -std=c99 -O2 -Wall -Wextra -march=x86-64-v3 -mpclmul tests/header_namespace.c -o header_namespace
+./header_namespace
 ```
 
 ## Sub before and after

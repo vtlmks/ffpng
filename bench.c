@@ -322,10 +322,10 @@ static void to_rgba8(uint8_t *src, uint32_t w, uint32_t h, uint8_t channels, uin
 	}
 }
 
-// [=]===^=[ ffpng ]============================================================[=]
-static int ffpng_decode(uint8_t *data, size_t len, struct decode_result *out) {
-	struct pd_image img;
-	if(pd_decode(data, len, &img) != 0) {
+// [=]===^=[ ffpng_dec ]========================================================[=]
+static int ffpng_dec(uint8_t *data, size_t len, struct decode_result *out) {
+	struct ffpng_image img;
+	if(ffpng_decode(data, len, &img) != 0) {
 		return 1;
 	}
 	out->pixels = img.pixels;
@@ -335,8 +335,8 @@ static int ffpng_decode(uint8_t *data, size_t len, struct decode_result *out) {
 	return 0;
 }
 
-// [=]===^=[ ffpng_free ]=======================================================[=]
-static void ffpng_free(struct decode_result *r) {
+// [=]===^=[ ffpng_free_result ]================================================[=]
+static void ffpng_free_result(struct decode_result *r) {
 	free(r->pixels);
 }
 
@@ -344,10 +344,10 @@ static void ffpng_free(struct decode_result *r) {
 // Reference decoder: ffpng's exact chunk parse + unfilter + expand, with the
 // inflate engine swapped to a single libdeflate_zlib_decompress call. A
 // head-to-head vs ffpng isolates the inflate engine. Defined in ldpng.c.
-extern int ldpng_decode(uint8_t *data, size_t len, struct pd_image *out);
+extern int ldpng_decode(uint8_t *data, size_t len, struct ffpng_image *out);
 
 static int ldpng_dec(uint8_t *data, size_t len, struct decode_result *out) {
-	struct pd_image img;
+	struct ffpng_image img;
 	if(ldpng_decode(data, len, &img) != 0) {
 		return 1;
 	}
@@ -402,7 +402,7 @@ static void spng_free(struct decode_result *r) {
 #ifdef FFPNG_BENCH_BLEND2D
 // [=]===^=[ ffpng_prgb_decode ]===============================================[=]
 static int ffpng_prgb_decode(uint8_t *data, size_t len, struct decode_result *out) {
-	if(ffpng_decode(data, len, out) == 0) {
+	if(ffpng_dec(data, len, out) == 0) {
 		BLPixelConverterCore converter;
 		BLFormatInfo source = { .depth = out->channels * 8 };
 
@@ -503,12 +503,12 @@ static void blend2d_free(struct decode_result *r) {
 // output we must reproduce.
 static struct decoder decoders[] = {
 	{ .name = "image-png", .decode = imagepng_dec, .free_pixels = imagepng_free_result },
-	{ .name = "ffpng", .decode = ffpng_decode, .free_pixels = ffpng_free },
+	{ .name = "ffpng", .decode = ffpng_dec, .free_pixels = ffpng_free_result },
 #ifdef FFPNG_BENCH_BLEND2D
-	{ .name = "ffpng-prgb", .decode = ffpng_prgb_decode, .free_pixels = ffpng_free },
+	{ .name = "ffpng-prgb", .decode = ffpng_prgb_decode, .free_pixels = ffpng_free_result },
 	{ .name = "blend2d", .decode = blend2d_decode, .free_pixels = blend2d_free },
 #endif
-	{ .name = "ldpng", .decode = ldpng_dec, .free_pixels = ffpng_free },
+	{ .name = "ldpng", .decode = ldpng_dec, .free_pixels = ffpng_free_result },
 	{ .name = "libspng", .decode = spng_dec, .free_pixels = spng_free },
 	{ .name = "stb_image", .decode = stb_decode, .free_pixels = stb_free },
 	{ .name = "libpng", .decode = libpng_decode, .free_pixels = libpng_free },

@@ -25,9 +25,9 @@ static int32_t ldpng_inflate_stream(uint8_t *in, size_t inlen, uint8_t *out, siz
 	return 0;
 }
 
-#define pd_decode ldpng_decode
-#define pd_free pd_free_ldunused
-#define pd_free_thread_cache pd_free_thread_cache_ldunused
+#define ffpng_decode ldpng_decode
+#define ffpng_free ldpng_free_unused
+#define ffpng_free_thread_cache ldpng_free_thread_cache_unused
 #define FFPNG_EXTERNAL_INFLATE
 #define FFPNG_INFLATE_STREAM ldpng_inflate_stream
 #define FFPNG_IMPLEMENTATION
@@ -35,6 +35,6 @@ static int32_t ldpng_inflate_stream(uint8_t *in, size_t inlen, uint8_t *out, siz
 #undef FFPNG_IMPLEMENTATION
 #undef FFPNG_INFLATE_STREAM
 #undef FFPNG_EXTERNAL_INFLATE
-#undef pd_free_thread_cache
-#undef pd_free
-#undef pd_decode
+#undef ffpng_free_thread_cache
+#undef ffpng_free
+#undef ffpng_decode
