@@ -1536,7 +1536,7 @@ static void ffpng__expand_row(uint8_t *src, uint8_t *dst, uint32_t width, uint32
 	switch(ct) {
 		case 0: {
 			uint32_t maxval = (1u << bd) - 1;
-			uint32_t tgray = (trns_len >= 2) ? ((uint32_t)trns[0] << 8 | trns[1]) : 0xffffffffu;
+			uint32_t tgray = (trns_len >= 2) ? (((uint32_t)trns[0] << 8 | trns[1]) & maxval) : 0xffffffffu;
 			for(uint32_t x = 0; x < width; ++x) {
 				uint32_t raw16, v8;
 				if(bd == 16) {
@@ -1561,11 +1561,13 @@ static void ffpng__expand_row(uint8_t *src, uint8_t *dst, uint32_t width, uint32
 		} break;
 
 		case 2: {
+			uint32_t maxval = (1u << bd) - 1;
 			uint32_t tr = 0xffffffffu, tg = 0, tb = 0;
+
 			if(trns_len >= 6) {
-				tr = (uint32_t)trns[0] << 8 | trns[1];
-				tg = (uint32_t)trns[2] << 8 | trns[3];
-				tb = (uint32_t)trns[4] << 8 | trns[5];
+				tr = ((uint32_t)trns[0] << 8 | trns[1]) & maxval;
+				tg = ((uint32_t)trns[2] << 8 | trns[3]) & maxval;
+				tb = ((uint32_t)trns[4] << 8 | trns[5]) & maxval;
 			}
 			for(uint32_t x = 0; x < width; ++x) {
 				uint32_t r16, g16, b16;
@@ -2731,7 +2733,12 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 				}
 				idat = grown;
 			}
-			memcpy(idat + idat_len, cdata, clen);
+
+			if(clen > 0) {
+				memcpy(idat + idat_len, cdata, clen);
+
+			}
+
 			idat_len = needed;
 
 		} else if(memcmp(type, "IEND", 4) == 0) {
