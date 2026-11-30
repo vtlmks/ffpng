@@ -58,7 +58,7 @@ struct ffpng__bitreader {
 #define FFPNG__FAST_BITS 9
 #define FFPNG__FAST12_BITS 12
 #define FFPNG__SMALL_FAST_BITS 8
-// comb packs code length in 0..7, literal advance in 8..9, pair length in 10..13, EOB/LIT in 14/15, payload in 16..31; zero selects canonical decoding.
+// General comb entries pack code length in 0..7, literal advance in 8..9, pair length in 10..13, EOB/LIT in 14/15, payload in 16..31; zero selects canonical decoding.
 #define FFPNG__COMB_LIT 0x8000u
 #define FFPNG__COMB_EOB 0x4000u
 #if 0
@@ -329,9 +329,10 @@ static inline uint32_t ffpng__bit_reverse16(uint32_t v, uint32_t bits) {
 	return v >> (16 - bits);
 }
 
-// [=]===^=[ ffpng__huff_build ]======================================================[=]
+// [=]===^=[ ffpng__huff_build_tables ]===============================================[=]
 // mode is 0 for literal, 1 for combined literal, 2 for combined distance, and 3 for packed distance.
-static int32_t ffpng__huff_build(struct ffpng__huff *h, uint8_t *lengths, uint32_t num, uint32_t mode) {
+__attribute__((always_inline))
+static inline int32_t ffpng__huff_build_tables(struct ffpng__huff *h, uint8_t *lengths, uint32_t num, uint32_t mode, uint32_t *pairs) {
 	uint32_t sizes[17] = { 0 };
 	uint32_t next_code[16];
 	uint32_t next_rev[10];
@@ -452,7 +453,8 @@ static int32_t ffpng__huff_build(struct ffpng__huff *h, uint8_t *lengths, uint32
 
 	// Table doubling is about 7x cheaper than strided scatter plus a full fusion scan while producing the same extensions.
 	if(mode == 1) {
-		uint16_t sorted[288];
+		uint16_t symbols[288];
+		uint16_t *sorted = pairs ? h->value : symbols;
 		uint16_t codes[288];
 		uint32_t offset[16];
 		uint32_t o = 0;
@@ -467,7 +469,7 @@ static int32_t ffpng__huff_build(struct ffpng__huff *h, uint8_t *lengths, uint32
 		for(uint32_t i = 0; i < num; ++i) {
 			uint32_t s = lengths[i];
 			if(s) {
-				if(s > FFPNG__FAST12_BITS) {
+				if(!pairs && s > FFPNG__FAST12_BITS) {
 					uint32_t c = next_code[s] - h->firstcode[s] + h->firstsymbol[s];
 					h->size[c] = (uint8_t)s;
 					h->value[c] = (uint16_t)i;
@@ -479,15 +481,35 @@ static int32_t ffpng__huff_build(struct ffpng__huff *h, uint8_t *lengths, uint32
 				}
 			}
 		}
-		memset(h->comb, 0, sizeof(h->comb));
+		uint32_t pair_start[FFPNG__FAST12_BITS + 1];
+		uint32_t pair_count = 0;
+		uint32_t min_len = 1;
+
+		h->comb[0] = 0;
+		h->comb[1] = 0; // NOTE(peter): Each doubling initializes the next half from these seeds.
+
+		if(pairs) {
+			while(min_len <= FFPNG__FAST12_BITS && !lit_sizes[min_len]) {
+				++min_len;
+
+			}
+		}
+
 		uint32_t si = 0;
+
 		for(uint32_t len = 1; len <= FFPNG__FAST12_BITS; ++len) {
 			uint32_t cw = h->firstcode[len];
+			pair_start[len] = pair_count;
+
 			for(uint32_t n = 0; n < sizes[len]; ++n) {
 				uint32_t i = sorted[si++];
 				uint32_t idx = ffpng__bit_reverse16(cw, len);
 				uint32_t centry;
-				if(i < 256) {
+
+				if(pairs) {
+					centry = i < 256 ? (i << 8) | (1u << 6) | len : 0;
+
+				} else if(i < 256) {
 					centry = FFPNG__COMB_LIT | (1u << 8) | ((uint32_t)i << 16) | len;
 
 				} else if(i == 256) {
@@ -519,11 +541,43 @@ static int32_t ffpng__huff_build(struct ffpng__huff *h, uint8_t *lengths, uint32
 					for(uint32_t b = offset[len2]; b < end2; ++b) {
 						uint32_t sym2 = sorted[b];
 						uint32_t idx = codes[sym1] | ((uint32_t)codes[sym2] << len1);
-						// Bits 10..13 preserve the first literal length for the cold tail.
-						h->comb[idx] = FFPNG__COMB_LIT | (2u << 8) | ((uint32_t)len1 << 10) | ((uint32_t)sym1 << 16) | ((uint32_t)sym2 << 24) | len;
+
+						if(pairs) {
+							h->comb[idx] = (sym2 << 16) | (sym1 << 8) | (2u << 6) | len;
+
+							if(len + min_len <= FFPNG__FAST12_BITS) {
+								pairs[pair_count++] = idx | (sym1 << 16) | (sym2 << 24);
+
+							}
+
+						} else {
+							// Bits 10..13 preserve the first literal length for the cold tail.
+							h->comb[idx] = FFPNG__COMB_LIT | (2u << 8) | ((uint32_t)len1 << 10) | ((uint32_t)sym1 << 16) | ((uint32_t)sym2 << 24) | len;
+
+						}
 					}
 				}
 			}
+
+			if(pairs) {
+				for(uint32_t len1 = min_len; len1 + 2 * min_len <= len; ++len1) {
+					uint32_t pair_len = len - len1;
+					uint32_t end_pair = pair_start[pair_len + 1];
+
+					for(uint32_t i = pair_start[pair_len]; i < end_pair; ++i) {
+						uint32_t pair = pairs[i];
+						uint32_t key = (pair & ((1u << FFPNG__FAST12_BITS) - 1)) << len1;
+						uint32_t payload = (pair & 0xffff0000u) | (3u << 6) | len;
+
+						for(uint32_t j = 0; j < lit_sizes[len1]; ++j) {
+							uint32_t symbol = sorted[offset[len1] + j];
+							h->comb[key | codes[symbol]] = payload | (symbol << 8);
+
+						}
+					}
+				}
+			}
+
 			if(len < FFPNG__FAST12_BITS) {
 				memcpy(h->comb + (1u << len), h->comb, (1u << len) * sizeof(h->comb[0]));
 			}
@@ -531,6 +585,12 @@ static int32_t ffpng__huff_build(struct ffpng__huff *h, uint8_t *lengths, uint32
 
 	}
 	return 0;
+}
+
+// [=]===^=[ ffpng__huff_build ]======================================================[=]
+static int32_t ffpng__huff_build(struct ffpng__huff *h, uint8_t *lengths, uint32_t num, uint32_t mode) {
+	return ffpng__huff_build_tables(h, lengths, num, mode, 0);
+
 }
 
 // [=]===^=[ ffpng__small_huff_build ]================================================[=]
@@ -1091,6 +1151,17 @@ static inline __m128i ffpng__paeth_predict_simd(__m128i a, __m128i b, __m128i c,
 
 }
 
+// [=]===^=[ ffpng__paeth_reconstruct_simd ]==========================================[=]
+// NOTE(peter): Adding the residual before selection lets the last blend feed the next pixel directly.
+static inline __m128i ffpng__paeth_reconstruct_simd(__m128i a, __m128i b, __m128i diagonal, __m128i d, __m128i filtered) {
+	__m128i lo = _mm_min_epi16(a, b);
+	__m128i hi = _mm_max_epi16(a, b);
+	__m128i threshold = _mm_sub_epi16(d, a);
+	__m128i pixel = _mm_blendv_epi8(_mm_add_epi8(lo, filtered), diagonal, _mm_cmpgt_epi16(hi, threshold));
+	return _mm_blendv_epi8(_mm_add_epi8(hi, filtered), pixel, _mm_cmpgt_epi16(threshold, lo));
+
+}
+
 // [=]===^=[ ffpng__paeth_simd_bpp4 ]=================================================[=]
 // Keep the reconstructed left pixel in the low lanes; moving it between lanes lengthens the recurrence.
 static void ffpng__paeth_simd_bpp4(uint8_t *cur, uint8_t *prev, size_t n) {
@@ -1102,18 +1173,44 @@ static void ffpng__paeth_simd_bpp4(uint8_t *cur, uint8_t *prev, size_t n) {
 		__m128i above = _mm_loadu_si128((__m128i *)(prev + i));
 		__m128i filtered = _mm_loadu_si128((__m128i *)(cur + i));
 		__m128i above_left = _mm_alignr_epi8(above, prev_tail, 12);
+
+		if(_mm_testz_si128(filtered, filtered) && _mm_cvtsi128_si32(_mm_packus_epi16(a, a)) == _mm_cvtsi128_si32(above_left)) {
+			_mm_storeu_si128((__m128i *)(cur + i), above);
+
+			while(n - i >= 48) {
+				__m256i block = _mm256_loadu_si256((__m256i *)(cur + i + 16));
+
+				if(!_mm256_testz_si256(block, block)) {
+					break;
+
+				}
+
+				__m256i source = _mm256_loadu_si256((__m256i *)(prev + i + 16));
+				_mm256_storeu_si256((__m256i *)(cur + i + 16), source);
+				above = _mm256_extracti128_si256(source, 1);
+				i += 32;
+
+			}
+
+			a = _mm_cvtepu8_epi16(_mm_srli_si128(above, 12));
+			prev_tail = above;
+			continue;
+
+		}
+
+		__m128i diagonal = _mm_add_epi8(above_left, filtered);
 		__m128i b0 = _mm_cvtepu8_epi16(above);
-		__m128i b1 = _mm_cvtepu8_epi16(_mm_srli_si128(above, 8));
-		__m128i c0 = _mm_cvtepu8_epi16(above_left);
-		__m128i c1 = _mm_cvtepu8_epi16(_mm_srli_si128(above_left, 8));
+		__m128i b1 = _mm_cvtepu8_epi16(_mm_loadl_epi64((__m128i *)(prev + i + 8)));
+		__m128i diagonal0 = _mm_cvtepu8_epi16(diagonal);
+		__m128i diagonal1 = _mm_cvtepu8_epi16(_mm_srli_si128(diagonal, 8));
 		__m128i f0 = _mm_cvtepu8_epi16(filtered);
-		__m128i f1 = _mm_cvtepu8_epi16(_mm_srli_si128(filtered, 8));
-		__m128i d0 = _mm_sub_epi16(_mm_add_epi16(c0, _mm_add_epi16(c0, c0)), b0);
-		__m128i d1 = _mm_sub_epi16(_mm_add_epi16(c1, _mm_add_epi16(c1, c1)), b1);
-		__m128i p0 = _mm_add_epi8(ffpng__paeth_predict_simd(a, b0, c0, d0), f0);
-		__m128i p1 = _mm_add_epi8(ffpng__paeth_predict_simd(p0, _mm_srli_si128(b0, 8), _mm_srli_si128(c0, 8), _mm_srli_si128(d0, 8)), _mm_srli_si128(f0, 8));
-		__m128i p2 = _mm_add_epi8(ffpng__paeth_predict_simd(p1, b1, c1, d1), f1);
-		__m128i p3 = _mm_add_epi8(ffpng__paeth_predict_simd(p2, _mm_srli_si128(b1, 8), _mm_srli_si128(c1, 8), _mm_srli_si128(d1, 8)), _mm_srli_si128(f1, 8));
+		__m128i f1 = _mm_cvtepu8_epi16(_mm_loadl_epi64((__m128i *)(cur + i + 8)));
+		__m128i d0 = _mm_maddubs_epi16(_mm_unpacklo_epi8(above_left, above), _mm_set1_epi16(0xff03));
+		__m128i d1 = _mm_maddubs_epi16(_mm_unpackhi_epi8(above_left, above), _mm_set1_epi16(0xff03));
+		__m128i p0 = ffpng__paeth_reconstruct_simd(a, b0, diagonal0, d0, f0);
+		__m128i p1 = ffpng__paeth_reconstruct_simd(p0, _mm_srli_si128(b0, 8), _mm_srli_si128(diagonal0, 8), _mm_srli_si128(d0, 8), _mm_srli_si128(f0, 8));
+		__m128i p2 = ffpng__paeth_reconstruct_simd(p1, b1, diagonal1, d1, f1);
+		__m128i p3 = ffpng__paeth_reconstruct_simd(p2, _mm_srli_si128(b1, 8), _mm_srli_si128(diagonal1, 8), _mm_srli_si128(d1, 8), _mm_srli_si128(f1, 8));
 		__m128i result = _mm_packus_epi16(_mm_unpacklo_epi64(p0, p1), _mm_unpacklo_epi64(p2, p3));
 
 		_mm_storeu_si128((__m128i *)(cur + i), result);
@@ -1147,18 +1244,31 @@ static void ffpng__paeth_simd_bpp3(uint8_t *cur, uint8_t *prev, size_t n) {
 		__m128i above = _mm_loadu_si128((__m128i *)(prev + i));
 		__m128i filtered = _mm_loadu_si128((__m128i *)(cur + i));
 		__m128i above_left = _mm_alignr_epi8(above, _mm_slli_si128(prev_tail, 4), 13);
+		__m128i mask = _mm_set_epi32(0, -1, -1, -1);
+
+		if(_mm_testz_si128(filtered, mask) && (((uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(a, a)) ^ (uint32_t)_mm_cvtsi128_si32(above_left)) & 0xffffff) == 0) {
+			_mm_storel_epi64((__m128i *)(cur + i), above);
+			uint32_t tail = (uint32_t)_mm_extract_epi32(above, 2);
+			memcpy(cur + i + 8, &tail, 4);
+			a = _mm_cvtepu8_epi16(_mm_srli_si128(above, 9));
+			prev_tail = above;
+			continue;
+
+		}
+
+		__m128i diagonal = _mm_add_epi8(above_left, filtered);
 		__m128i b0 = _mm_cvtepu8_epi16(above);
-		__m128i b1 = _mm_cvtepu8_epi16(_mm_srli_si128(above, 6));
-		__m128i c0 = _mm_cvtepu8_epi16(above_left);
-		__m128i c1 = _mm_cvtepu8_epi16(_mm_srli_si128(above_left, 6));
+		__m128i b1 = _mm_cvtepu8_epi16(_mm_loadl_epi64((__m128i *)(prev + i + 6)));
+		__m128i diagonal0 = _mm_cvtepu8_epi16(diagonal);
+		__m128i diagonal1 = _mm_cvtepu8_epi16(_mm_srli_si128(diagonal, 6));
 		__m128i f0 = _mm_cvtepu8_epi16(filtered);
-		__m128i f1 = _mm_cvtepu8_epi16(_mm_srli_si128(filtered, 6));
-		__m128i d0 = _mm_sub_epi16(_mm_add_epi16(c0, _mm_add_epi16(c0, c0)), b0);
-		__m128i d1 = _mm_sub_epi16(_mm_add_epi16(c1, _mm_add_epi16(c1, c1)), b1);
-		__m128i p0 = _mm_add_epi8(ffpng__paeth_predict_simd(a, b0, c0, d0), f0);
-		__m128i p1 = _mm_add_epi8(ffpng__paeth_predict_simd(p0, _mm_srli_si128(b0, 6), _mm_srli_si128(c0, 6), _mm_srli_si128(d0, 6)), _mm_srli_si128(f0, 6));
-		__m128i p2 = _mm_add_epi8(ffpng__paeth_predict_simd(p1, b1, c1, d1), f1);
-		__m128i p3 = _mm_add_epi8(ffpng__paeth_predict_simd(p2, _mm_srli_si128(b1, 6), _mm_srli_si128(c1, 6), _mm_srli_si128(d1, 6)), _mm_srli_si128(f1, 6));
+		__m128i f1 = _mm_cvtepu8_epi16(_mm_loadl_epi64((__m128i *)(cur + i + 6)));
+		__m128i d0 = _mm_maddubs_epi16(_mm_unpacklo_epi8(above_left, above), _mm_set1_epi16(0xff03));
+		__m128i d1 = _mm_alignr_epi8(_mm_maddubs_epi16(_mm_unpackhi_epi8(above_left, above), _mm_set1_epi16(0xff03)), d0, 12);
+		__m128i p0 = ffpng__paeth_reconstruct_simd(a, b0, diagonal0, d0, f0);
+		__m128i p1 = ffpng__paeth_reconstruct_simd(p0, _mm_srli_si128(b0, 6), _mm_srli_si128(diagonal0, 6), _mm_srli_si128(d0, 6), _mm_srli_si128(f0, 6));
+		__m128i p2 = ffpng__paeth_reconstruct_simd(p1, b1, diagonal1, d1, f1);
+		__m128i p3 = ffpng__paeth_reconstruct_simd(p2, _mm_srli_si128(b1, 6), _mm_srli_si128(diagonal1, 6), _mm_srli_si128(d1, 6), _mm_srli_si128(f1, 6));
 		__m128i result = _mm_shuffle_epi8(_mm_packus_epi16(_mm_unpacklo_epi64(p0, p1), _mm_unpacklo_epi64(p2, p3)), pack);
 		uint32_t tail = (uint32_t)_mm_extract_epi32(result, 2);
 
@@ -1263,45 +1373,45 @@ static void ffpng__sub_simd_bpp3(uint8_t *cur, size_t n) {
 }
 
 // [=]===^=[ ffpng__avg_simd_bpp4 ]===================================================[=]
+// NOTE(peter): Complementing both inputs turns PAVGB's upward rounding into PNG's downward rounding.
 static void ffpng__avg_simd_bpp4(uint8_t *cur, uint8_t *prev, size_t n) {
-	// Correcting avg_epu8 by the low xor bit avoids a u16 widen and pack on the loop-carried chain.
-	__m128i one = _mm_set1_epi8(1);
-	__m128i a = _mm_setzero_si128();
+	__m128i ones = _mm_set1_epi8(-1);
+	__m128i inv_left = ones;
+
 	for(size_t i = 0; i < n; i += 4) {
-		int bt, ct;
-		memcpy(&bt, prev + i, 4);
-		memcpy(&ct, cur + i, 4);
-		__m128i b = _mm_cvtsi32_si128(bt);
-		__m128i cv = _mm_cvtsi32_si128(ct);
-		__m128i favg = _mm_sub_epi8(_mm_avg_epu8(a, b), _mm_and_si128(_mm_xor_si128(a, b), one));
-		__m128i res = _mm_add_epi8(cv, favg);
-		int rt = _mm_cvtsi128_si32(res);
-		memcpy(cur + i, &rt, 4);
-		a = res;
+		uint32_t above, filtered;
+
+		memcpy(&above, prev + i, 4);
+		memcpy(&filtered, cur + i, 4);
+		__m128i inv_above = _mm_xor_si128(_mm_cvtsi32_si128(above), ones);
+		inv_left = _mm_sub_epi8(_mm_avg_epu8(inv_left, inv_above), _mm_cvtsi32_si128(filtered));
+		uint32_t pixel = (uint32_t)_mm_cvtsi128_si32(_mm_xor_si128(inv_left, ones));
+		memcpy(cur + i, &pixel, 4);
+
 	}
 }
 
 // [=]===^=[ ffpng__avg_simd_bpp3 ]===================================================[=]
 static void ffpng__avg_simd_bpp3(uint8_t *cur, uint8_t *prev, size_t n) {
-	__m128i one = _mm_set1_epi8(1);
-	__m128i a = _mm_setzero_si128();
+	__m128i ones = _mm_set1_epi8(-1);
+	__m128i inv_left = ones;
 	size_t i = 0;
+
 	for(; i + 4 <= n; i += 3) {
-		int bt, ct;
-		memcpy(&bt, prev + i, 4);
-		memcpy(&ct, cur + i, 4);
-		__m128i b = _mm_cvtsi32_si128(bt);
-		__m128i cv = _mm_cvtsi32_si128(ct);
-		__m128i favg = _mm_sub_epi8(_mm_avg_epu8(a, b), _mm_and_si128(_mm_xor_si128(a, b), one));
-		__m128i res = _mm_add_epi8(cv, favg);
-		int rt = _mm_cvtsi128_si32(res);
-		uint16_t lo = (uint16_t)rt;
+		uint32_t above, filtered;
+
+		memcpy(&above, prev + i, 4);
+		memcpy(&filtered, cur + i, 4);
+		__m128i inv_above = _mm_xor_si128(_mm_cvtsi32_si128(above), ones);
+		inv_left = _mm_sub_epi8(_mm_avg_epu8(inv_left, inv_above), _mm_cvtsi32_si128(filtered));
+		uint32_t pixel = (uint32_t)_mm_cvtsi128_si32(_mm_xor_si128(inv_left, ones));
+		uint16_t lo = (uint16_t)pixel;
 		memcpy(cur + i, &lo, 2);
-		cur[i + 2] = (uint8_t)(rt >> 16);
-		a = res;
+		cur[i + 2] = (uint8_t)(pixel >> 16);
+
 	}
 
-	uint32_t left = (uint32_t)_mm_cvtsi128_si32(a);
+	uint32_t left = ~(uint32_t)_mm_cvtsi128_si32(inv_left);
 
 	for(; i < n; ++i) {
 		cur[i] = (uint8_t)(cur[i] + (((left & 255) + prev[i]) >> 1));
@@ -1398,6 +1508,25 @@ static uint32_t ffpng__sample_bits(uint8_t *row, uint32_t i, uint32_t bd) {
 	return (byte >> shift) & ((1u << bd) - 1);
 }
 
+// [=]===^=[ ffpng__expand_packed ]===================================================[=]
+__attribute__((always_inline))
+static inline void ffpng__expand_packed(uint8_t *src, uint8_t *dst, uint32_t width, uint32_t bd, uint8_t *plte, uint8_t *trns, uint32_t trns_len, uint32_t out_ch) {
+	for(uint32_t x = 0; x < width; ++x) {
+		uint32_t idx = ffpng__sample_bits(src, x, bd);
+		dst[0] = plte[idx * 3 + 0];
+		dst[1] = plte[idx * 3 + 1];
+		dst[2] = plte[idx * 3 + 2];
+
+		if(out_ch == 4) {
+			dst[3] = idx < trns_len ? trns[idx] : 0xff;
+
+		}
+
+		dst += out_ch;
+
+	}
+}
+
 // [=]===^=[ ffpng__expand_row ]======================================================[=]
 static void ffpng__expand_row(uint8_t *src, uint8_t *dst, uint32_t width, uint32_t bd, int32_t ct, uint8_t *plte, uint8_t *trns, uint32_t trns_len, uint32_t out_ch, uint32_t *pal32) {
 	if(bd == 8 && (ct == 6 || ct == 4 || (ct == 2 && out_ch == 3) || (ct == 0 && out_ch == 1))) {
@@ -1464,12 +1593,12 @@ static void ffpng__expand_row(uint8_t *src, uint8_t *dst, uint32_t width, uint32
 		} break;
 
 		case 3: {
-			if(bd == 8 && pal32 && out_ch == 4) {
+			if(bd == 8 && out_ch == 4) {
 				for(uint32_t x = 0; x < width; ++x) {
 					memcpy(dst + (size_t)x * 4, &pal32[src[x]], 4);
 				}
 
-			} else if(bd == 8 && pal32) {
+			} else if(bd == 8) {
 				// Overlapping four-byte stores reduce store count; the final pixel is exact to prevent row overrun.
 				uint32_t x = 0;
 				for(; x + 1 < width; ++x) {
@@ -1483,16 +1612,31 @@ static void ffpng__expand_row(uint8_t *src, uint8_t *dst, uint32_t width, uint32
 					dst[2] = (uint8_t)(p >> 16);
 				}
 
+			} else if(bd == 1) {
+				if(out_ch == 4) {
+					ffpng__expand_packed(src, dst, width, 1, plte, trns, trns_len, 4);
+
+				} else {
+					ffpng__expand_packed(src, dst, width, 1, plte, trns, trns_len, 3);
+
+				}
+
+			} else if(bd == 2) {
+				if(out_ch == 4) {
+					ffpng__expand_packed(src, dst, width, 2, plte, trns, trns_len, 4);
+
+				} else {
+					ffpng__expand_packed(src, dst, width, 2, plte, trns, trns_len, 3);
+
+				}
+
 			} else {
-				for(uint32_t x = 0; x < width; ++x) {
-					uint32_t idx = (bd == 8) ? src[x] : ffpng__sample_bits(src, x, bd);
-					dst[0] = plte[idx * 3 + 0];
-					dst[1] = plte[idx * 3 + 1];
-					dst[2] = plte[idx * 3 + 2];
-					if(out_ch == 4) {
-						dst[3] = idx < trns_len ? trns[idx] : 0xff;
-					}
-					dst += out_ch;
+				if(out_ch == 4) {
+					ffpng__expand_packed(src, dst, width, 4, plte, trns, trns_len, 4);
+
+				} else {
+					ffpng__expand_packed(src, dst, width, 4, plte, trns, trns_len, 3);
+
 				}
 			}
 		} break;
@@ -1801,7 +1945,99 @@ static inline void ffpng__refill_values(uint8_t **in, uint8_t *end, uint64_t *bi
 
 // [=]===^=[ ffpng__inflate_block ]===================================================[=]
 // big selects the 12-bit cascade, and mode 2 delays its fourth lookup until three entries prove literal.
-static int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, struct ffpng__huff *lit, struct ffpng__huff *dist, uint8_t *restrict out, size_t outsize, size_t *outpos, uint32_t big, struct ffpng__sink *sink) {
+static int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, struct ffpng__huff *lit, struct ffpng__huff *dist, uint8_t *restrict out, size_t outsize, size_t *outpos, uint32_t big, struct ffpng__sink *sink, uint32_t literal_only) {
+	if(literal_only) {
+		size_t pos = *outpos;
+
+		for(;;) {
+			size_t limit = outsize;
+
+			if(sink && outsize - pos > FFPNG__STREAM_CHUNK) {
+				limit = pos + FFPNG__STREAM_CHUNK;
+
+			}
+
+			if((size_t)(b->end - b->in) >= 8 && limit - pos >= 9) {
+				uint64_t bits = b->bitbuf;
+				uint32_t count = b->bitcnt;
+				uint8_t *in = b->in;
+				ffpng__refill_values(&in, b->end, &bits, &count);
+				uint32_t entry = lit->comb[bits & ((1u << FFPNG__FAST12_BITS) - 1)];
+
+				// NOTE(peter): Zero consumes no bits or bytes, so lookahead stops at EOB or a long code.
+				for(;;) {
+#pragma GCC unroll 3
+					for(uint32_t i = 0; i < 3; ++i) {
+						uint32_t payload = entry >> 8;
+						bits >>= entry & 63;
+						memcpy(out + pos, &payload, 4);
+						pos += (entry >> 6) & 3;
+						count -= entry;
+						entry = lit->comb[bits & ((1u << FFPNG__FAST12_BITS) - 1)];
+
+					}
+
+					count &= 63;
+
+					if(!entry || (size_t)(b->end - in) < 8 || limit - pos < 9) {
+						break;
+
+					}
+
+					ffpng__refill_values(&in, b->end, &bits, &count);
+
+				}
+
+				b->in = in;
+				b->bitbuf = bits;
+				b->bitcnt = count;
+
+			}
+
+			if(limit < outsize && limit - pos < 9 && ffpng__sink_consume(sink, pos, FFPNG__INFLATE_WINDOW)) {
+				return -1;
+
+			}
+
+			if(b->bitcnt < 16) {
+				ffpng__refill(b);
+
+			}
+
+			uint32_t key = ffpng__bit_reverse16((uint32_t)b->bitbuf & 0xffff, 16);
+			uint32_t s = 1;
+
+			while((int32_t)key >= lit->maxcode[s]) {
+				++s;
+
+			}
+
+			if(s == 16) {
+				return -1;
+
+			}
+
+			uint32_t idx = (key >> (16 - s)) - lit->firstcode[s] + lit->firstsymbol[s];
+			uint32_t sym = lit->value[idx];
+			b->bitbuf >>= s;
+			b->bitcnt -= s;
+
+			if(sym == 256) {
+				*outpos = pos;
+				return 0;
+
+			}
+
+			if(pos == outsize) {
+				return -1;
+
+			}
+
+			out[pos++] = (uint8_t)sym;
+
+		}
+	}
+
 #if FFPNG__TEST_ZEN4_INFLATER
 	size_t pos = *outpos;
 	for(;;) {
@@ -2178,7 +2414,7 @@ static void ffpng__inflate_fixed_tables(struct ffpng__huff *lit, struct ffpng__h
 }
 
 // [=]===^=[ ffpng__inflate_dynamic_tables ]==========================================[=]
-static int32_t ffpng__inflate_dynamic_tables(struct ffpng__bitreader *b, struct ffpng__huff *lit, struct ffpng__huff *dist, uint32_t big) {
+static int32_t ffpng__inflate_dynamic_tables(struct ffpng__bitreader *b, struct ffpng__huff *lit, struct ffpng__huff *dist, uint32_t big, uint32_t *literal_only) {
 	uint32_t hlit = ffpng__getbits(b, 5) + 257;
 	uint32_t hdist = ffpng__getbits(b, 5) + 1;
 	uint32_t hclen = ffpng__getbits(b, 4) + 4;
@@ -2187,16 +2423,20 @@ static int32_t ffpng__inflate_dynamic_tables(struct ffpng__bitreader *b, struct 
 	for(uint32_t i = 0; i < hclen; ++i) {
 		cl_lengths[ffpng__clcidx[i]] = (uint8_t)ffpng__getbits(b, 3);
 	}
-	struct ffpng__huff cl;
-	if(ffpng__huff_build(&cl, cl_lengths, 19, 0) != 0) {
+
+	struct ffpng__small_cl_huff cl;
+
+	if(ffpng__small_cl_huff_build(&cl, cl_lengths) != 0) {
 		return -1;
+
 	}
 
 	uint8_t lengths[288 + 32];
 	uint32_t n = 0;
 	uint32_t total = hlit + hdist;
 	while(n < total) {
-		int32_t sym = ffpng__huff_decode(b, &cl);
+		int32_t sym = ffpng__small_cl_huff_decode(b, &cl);
+
 		if(sym < 0) {
 			return -1;
 		}
@@ -2227,9 +2467,34 @@ static int32_t ffpng__inflate_dynamic_tables(struct ffpng__bitreader *b, struct 
 		}
 	}
 
-	if(ffpng__huff_build(lit, lengths, hlit, big ? 1 : 0) != 0 || ffpng__huff_build(dist, lengths + hlit, hdist, big ? 2 : 3) != 0) {
-		return -1;
+	if(big && !FFPNG__TEST_ZEN4_INFLATER) {
+		uint32_t i = 257;
+
+		while(i < hlit && !lengths[i]) {
+			++i;
+
+		}
+
+		*literal_only = i == hlit;
+
 	}
+
+	if(*literal_only) {
+		if(ffpng__huff_build_tables(lit, lengths, hlit, 1, dist->comb)) {
+			return -1;
+
+		}
+
+	} else if(ffpng__huff_build(lit, lengths, hlit, big ? 1 : 0)) {
+		return -1;
+
+	}
+
+	if(ffpng__huff_build(dist, lengths + hlit, hdist, big ? 2 : 3)) {
+		return -1;
+
+	}
+
 	return 0;
 }
 
@@ -2273,13 +2538,17 @@ static int32_t ffpng__inflate_large_stream(uint8_t *in, size_t inlen, uint8_t *o
 
 		} else if(btype == 1 || btype == 2) {
 			struct ffpng__huff lit, dist;
+			uint32_t literal_only = 0;
+
 			if(btype == 1) {
 				ffpng__inflate_fixed_tables(&lit, &dist, big);
 
-			} else if(ffpng__inflate_dynamic_tables(&b, &lit, &dist, big)) {
+			} else if(ffpng__inflate_dynamic_tables(&b, &lit, &dist, big, &literal_only)) {
 				return -1;
+
 			}
-			if(ffpng__inflate_block(&b, &lit, &dist, out, outsize, &outpos, big, sink)) {
+
+			if(ffpng__inflate_block(&b, &lit, &dist, out, outsize, &outpos, big, sink, literal_only)) {
 				return -1;
 			}
 
@@ -2617,12 +2886,30 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 				break;
 			}
 			for(uint32_t r = 0; r < ph[p]; ++r) {
-				ffpng__expand_row(praw + (size_t)r * (prb[p] + 1) + 1, temp, pw[p], bd, ct, plte, trns, eff_trns, out_ch, pal32_ptr);
+				uint8_t *src = praw + (size_t)r * (prb[p] + 1) + 1;
 				uint32_t y = ffpng__a7_yorig[p] + r * ffpng__a7_ystep[p];
 				uint8_t *dstrow = pixels + (size_t)y * width * out_ch;
-				for(uint32_t c = 0; c < pw[p]; ++c) {
-					uint32_t x = ffpng__a7_xorig[p] + c * ffpng__a7_xstep[p];
-					memcpy(dstrow + (size_t)x * out_ch, temp + (size_t)c * out_ch, out_ch);
+
+				if(ffpng__a7_xstep[p] == 1) {
+					ffpng__expand_row(src, dstrow, pw[p], bd, ct, plte, trns, eff_trns, out_ch, pal32_ptr);
+
+				} else if(ct == 6 && bd == 8) {
+					uint8_t *dst = dstrow + ffpng__a7_xorig[p] * 4;
+					size_t step = (size_t)ffpng__a7_xstep[p] * 4;
+
+					for(uint32_t c = 0; c < pw[p]; ++c) {
+						memcpy(dst + (size_t)c * step, src + (size_t)c * 4, 4);
+
+					}
+
+				} else {
+					ffpng__expand_row(src, temp, pw[p], bd, ct, plte, trns, eff_trns, out_ch, pal32_ptr);
+
+					for(uint32_t c = 0; c < pw[p]; ++c) {
+						uint32_t x = ffpng__a7_xorig[p] + c * ffpng__a7_xstep[p];
+						memcpy(dstrow + (size_t)x * out_ch, temp + (size_t)c * out_ch, out_ch);
+
+					}
 				}
 			}
 		}

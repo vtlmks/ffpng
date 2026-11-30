@@ -1,26 +1,29 @@
 # Benchmarks
 
-The current ffpng vs image-png results, including all 13 categories and the
-overall geometric mean, are in [README.md](README.md#ffpng-vs-image-png).
+The [README chart](README.md#ffpng-vs-image-png) shows ffpng's throughput advantage over image-png.
+The [numerical results](#throughput-by-category) include both decoders' throughput in all 13 categories and the overall geometric mean.
 Implementation details are in [TECHNICAL.md](TECHNICAL.md).
 
 ## Current image-png comparison
 
-Measured 2026-11-04 on a Ryzen 9 9950X3D with CPU boost disabled, using one
-thread with explicit affinity and real-time scheduling. The measured core
-belongs to the CCD with 32 MiB of L3 cache.
+Measured 2026-11-30 with boost disabled, the performance governor, and one
+thread pinned to logical CPU 9 under SCHED_OTHER. CPU 9 has 32 MiB of shared L3
+and SMT sibling 25 on both machines. Both used amd-pstate-epp and the identical
+benchmark executable. The Ryzen 9 9950X3D ran Linux 7.3.4-arch1-1 with microcode
+0xb404023. The Ryzen 9 7950X ran Linux 7.3.5-arch1-1 with microcode 0xa60120c.
 
 | Setting | Value |
 |---------|-------|
 | Corpus | QOI benchmark suite, 2,848 PNGs in 13 categories |
-| ffpng | Four-pixel Sub/Paeth filters and AVX2 patterns for short match distances |
+| ffpng | Compact code-length table, up to three literals per lookup in literal-only blocks, complemented-byte Average, and four-pixel RGB/RGBA Paeth with a zero-residual shortcut |
 | C compiler | GCC 16.2.1 20260810 |
 | Rust compiler | 1.98.0-nightly (`c1b22f44c`, 2026-06-17) |
 | image-png | Unmodified 0.18.1, submodule commit `4ab5484` |
 | Rust configuration | `unstable` portable SIMD, `target-cpu=x86-64-v3`, release optimization, LTO, one codegen unit |
 | Timing budget | 50 ms per decoder per image; minimum 5, maximum 2,000 iterations |
-| Result | ffpng 401.9 MP/s; image-png 293.9 MP/s; ratio 1.367 |
-| Correctness | 2,848 passed and zero failed for each decoder |
+| Ryzen 9 9950X3D | ffpng 459.6 MP/s, image-png 297.6 MP/s, ratio 1.544 |
+| Ryzen 9 7950X | ffpng 474.6 MP/s, image-png 327.7 MP/s, ratio 1.448 |
+| Correctness | 2,848 passed and zero failed for each decoder on each CPU |
 
 The checked-in [build script](build.sh) compiles the C decoder with
 `-std=c99 -O2 -march=x86-64-v3 -mbmi -mbmi2 -mpclmul`, function and loop
@@ -46,6 +49,70 @@ time. Category and overall throughput are geometric means of those per-image
 values; the overall mean weights images equally, rather than weighting the 13
 categories equally. The reported ratio is the geometric mean of per-image
 throughput ratios. Minimum times are also recorded but do not form the tables.
+
+### Throughput by category
+
+Throughput is in megapixels per second. Each ratio is ffpng throughput divided by
+image-png throughput on the same CPU.
+
+| Category | Images | 9950X3D ffpng | image-png | Ratio | 7950X ffpng | image-png | Ratio |
+|----------|-------:|--------------:|----------:|------:|------------:|----------:|------:|
+| **Overall** | **2848** | **459.6** | **297.6** | **1.544** | **474.6** | **327.7** | **1.448** |
+| textures_photo | 20 | 181.2 | 148.9 | 1.217 | 197.8 | 157.5 | 1.256 |
+| photo_kodak | 24 | 186.2 | 148.2 | 1.257 | 195.8 | 156.5 | 1.251 |
+| photo_tecnick | 100 | 298.3 | 234.2 | 1.274 | 312.2 | 220.2 | 1.418 |
+| photo_wikipedia | 49 | 200.3 | 156.2 | 1.282 | 221.6 | 168.1 | 1.318 |
+| textures_pk | 1002 | 531.4 | 405.8 | 1.309 | 514.6 | 413.5 | 1.245 |
+| textures_pk02 | 235 | 227.7 | 157.6 | 1.445 | 242.4 | 180.0 | 1.347 |
+| textures_pk01 | 113 | 286.0 | 190.3 | 1.503 | 309.0 | 217.7 | 1.419 |
+| textures_plants | 60 | 346.9 | 223.5 | 1.552 | 366.2 | 260.9 | 1.403 |
+| icon_64 | 213 | 355.8 | 225.6 | 1.577 | 354.7 | 240.1 | 1.477 |
+| pngimg | 187 | 479.4 | 281.1 | 1.706 | 511.5 | 330.2 | 1.549 |
+| screenshot_game | 618 | 532.9 | 295.9 | 1.801 | 566.7 | 348.1 | 1.628 |
+| screenshot_web | 14 | 978.3 | 446.3 | 2.192 | 942.3 | 447.2 | 2.107 |
+| icon_512 | 213 | 970.9 | 395.1 | 2.458 | 1145.2 | 512.9 | 2.233 |
+
+The following command regenerates the README chart from the throughput and ratio columns using Python and Matplotlib.
+
+```sh
+python3 chart.py
+```
+
+## Dynamic Huffman table setup
+
+The large inflater decodes each dynamic block’s code lengths and builds its literal and distance tables. The baseline used the general nine-bit decoder for the code-length alphabet. The compact variant reused the small inflater’s seven-bit, 128-byte table. The distance variant validated the distance tree on literal-only blocks and skipped constructing its unused lookup tables. The combined variant applied both changes.
+
+After an image-png oracle decode and an ffpng correctness check, each image had one counted ffpng decode. A pinned user-mode hardware core-cycle counter bracketed dynamic-table construction, from the first header field through the completed tables. Serialized RDPMC reads used the median of 1,024 empty intervals for overhead correction. The hardware counter ran without multiplexing. A tree with any length symbol counts as mixed. Blocks are grouped by bytes actually inflated. Fixed and stored blocks and the separate inflater for streams below 4 KiB are outside this measurement.
+
+The table reports mean core cycles per dynamic block with boost disabled on both CPUs.
+
+| CPU | Block type | Inflated KiB | Blocks | Mean KiB | Baseline | Skip distance | Compact | Both |
+|-----|------------|-------------:|-------:|---------:|---------:|--------------:|--------:|-----:|
+| 9950X3D | Mixed | <4 | 755 | 2.7 | 13,024 | 13,062 | 12,330 | 12,321 |
+| 9950X3D | Mixed | 4 to <16 | 913 | 10.6 | 11,450 | 11,466 | 10,722 | 10,921 |
+| 9950X3D | Mixed | 16 to <64 | 25,172 | 33.1 | 14,406 | 14,396 | 13,659 | 14,006 |
+| 9950X3D | Mixed | ≥64 | 16,327 | 194.4 | 15,590 | 15,483 | 14,732 | 14,964 |
+| 9950X3D | Literal-only | <4 | 4 | 1.4 | 11,429 | 10,748 | 11,568 | 10,574 |
+| 9950X3D | Literal-only | 4 to <16 | 22 | 15.4 | 12,962 | 12,026 | 12,775 | 11,808 |
+| 9950X3D | Literal-only | 16 to <64 | 15,282 | 32.0 | 14,470 | 13,632 | 14,296 | 13,288 |
+| 7950X | Mixed | <4 | 755 | 2.7 | 13,525 | 13,562 | 13,107 | 12,767 |
+| 7950X | Mixed | 4 to <16 | 913 | 10.6 | 12,727 | 12,848 | 12,415 | 12,090 |
+| 7950X | Mixed | 16 to <64 | 25,172 | 33.1 | 15,373 | 15,469 | 14,843 | 14,583 |
+| 7950X | Mixed | ≥64 | 16,327 | 194.4 | 16,109 | 16,151 | 15,471 | 15,211 |
+| 7950X | Literal-only | <4 | 4 | 1.4 | 12,551 | 10,823 | 11,501 | 10,482 |
+| 7950X | Literal-only | 4 to <16 | 22 | 15.4 | 14,313 | 13,132 | 13,893 | 12,586 |
+| 7950X | Literal-only | 16 to <64 | 15,282 | 32.0 | 15,754 | 14,548 | 15,248 | 13,932 |
+
+The 755 mixed blocks under 4 KiB averaged 2.7 KiB. Reusing the compact table saved 0.25 setup cycles per inflated byte on the 9950X3D in that group. The 16,327 mixed blocks of at least 64 KiB averaged 194.4 KiB and saved 0.004 cycles per byte. On the 7950X the corresponding savings were 0.151 and 0.003 cycles per byte. Only four literal-only blocks were smaller than 4 KiB. Across all 58,475 counted blocks, mean setup cost with both changes fell from 14,689 to 14,015 cycles on the 9950X3D and from 15,612 to 14,525 on the 7950X.
+
+The uninstrumented throughput comparison used 10 ms per decoder per image across all 2,848 images with boost disabled. Percentages are changes from the baseline geometric mean.
+
+| CPU | Skip distance | Compact | Both |
+|-----|--------------:|--------:|-----:|
+| 9950X3D | -0.12% | +0.51% | -0.05% |
+| 7950X | +0.11% | +0.32% | +1.12% |
+
+The integrated decoder uses the compact code-length table. It improved full-corpus throughput on both processors and reduced mean setup cost from 14,689 to 14,062 cycles per dynamic block on the 9950X3D and from 15,612 to 15,063 on the 7950X. Skipping distance-table construction saved setup cycles on literal-only blocks, but adding it to the compact variant lowered overall throughput on the 9950X3D.
 
 ## Match copying before and after
 
@@ -120,7 +187,7 @@ git submodule update --init
 ./build.sh
 curl -O https://qoiformat.org/benchmark/qoi_benchmark_suite.tar
 tar xf qoi_benchmark_suite.tar
-./bench --decoder image-png,ffpng --min-time-ms 50 --csv results.csv images
+chrt --other 0 taskset -c 9 ./bench --decoder image-png,ffpng --min-time-ms 50 --csv results.csv images
 python3 analyze.py results.csv
 ```
 
