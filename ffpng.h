@@ -254,17 +254,15 @@ static uint32_t ffpng__crc32_calc(uint8_t *buf, size_t len) {
 			x4 = _mm_clmulepi64_si128(x4, k12, 0x11);
 			x4 = _mm_xor_si128(_mm_xor_si128(x4, _mm_loadu_si128((__m128i *)(buf + o + 48))), x5);
 		}
-		__m128i x5 = _mm_clmulepi64_si128(x1, k34, 0x00);
-		x1 = _mm_clmulepi64_si128(x1, k34, 0x11);
-		x1 = _mm_xor_si128(_mm_xor_si128(x1, x2), x5);
-		x5 = _mm_clmulepi64_si128(x1, k34, 0x00);
-		x1 = _mm_clmulepi64_si128(x1, k34, 0x11);
-		x1 = _mm_xor_si128(_mm_xor_si128(x1, x3), x5);
-		x5 = _mm_clmulepi64_si128(x1, k34, 0x00);
-		x1 = _mm_clmulepi64_si128(x1, k34, 0x11);
-		x1 = _mm_xor_si128(_mm_xor_si128(x1, x4), x5);
+		__m128i fold48 = _mm_set_epi64x(0x174359406LL, 0x3db1ecdcLL);
+		__m128i fold32 = _mm_set_epi64x(0x15a546366LL, 0xf1da05aaLL);
+		x1 = _mm_xor_si128(_mm_clmulepi64_si128(x1, fold48, 0x00), _mm_clmulepi64_si128(x1, fold48, 0x11));
+		x2 = _mm_xor_si128(_mm_clmulepi64_si128(x2, fold32, 0x00), _mm_clmulepi64_si128(x2, fold32, 0x11));
+		x3 = _mm_xor_si128(_mm_clmulepi64_si128(x3, k34, 0x00), _mm_clmulepi64_si128(x3, k34, 0x11));
+		x1 = _mm_xor_si128(_mm_xor_si128(x1, x2), _mm_xor_si128(x3, x4));
+
 		for(; o < bulk; o += 16) {
-			x5 = _mm_clmulepi64_si128(x1, k34, 0x00);
+			__m128i x5 = _mm_clmulepi64_si128(x1, k34, 0x00);
 			x1 = _mm_clmulepi64_si128(x1, k34, 0x11);
 			x1 = _mm_xor_si128(_mm_xor_si128(x1, _mm_loadu_si128((__m128i *)(buf + o))), x5);
 		}
@@ -663,8 +661,10 @@ static int32_t ffpng__small_huff_build(struct ffpng__small_huff *h, uint8_t *len
 				entry = i < 30 ? (uint16_t)(s | ((uint32_t)ffpng__dist_extra[i] << 4) | (i << 8)) : (uint16_t)(s | (i << 8));
 
 			} else {
-				entry = (uint16_t)((s << 9) | i);
+				entry = (uint16_t)((i << 6) | s);
+
 			}
+
 			while(j < (1u << FFPNG__SMALL_FAST_BITS)) {
 				h->fast[j] = entry;
 				j += 1u << s;
@@ -730,12 +730,14 @@ static inline int32_t ffpng__small_huff_decode(struct ffpng__bitreader *b, struc
 		ffpng__refill(b);
 	}
 	uint32_t entry = h->fast[b->bitbuf & ((1u << FFPNG__SMALL_FAST_BITS) - 1)];
+
 	if(entry) {
-		uint32_t s = entry >> 9;
-		b->bitbuf >>= s;
-		b->bitcnt -= s;
-		return (int32_t)(entry & 511);
+		b->bitbuf >>= entry & 63;
+		b->bitcnt -= entry & 63;
+		return (int32_t)(entry >> 6);
+
 	}
+
 	uint32_t key = ffpng__bit_reverse16((uint32_t)(b->bitbuf & 0xffff), 16);
 	uint32_t s = FFPNG__SMALL_FAST_BITS + 1;
 	while((int32_t)key >= h->maxcode[s]) {
@@ -756,12 +758,14 @@ static inline int32_t ffpng__small_huff_decode(struct ffpng__bitreader *b, struc
 // [=]===^=[ ffpng__small_huff_decode_nf ]============================================[=]
 static inline int32_t ffpng__small_huff_decode_nf(struct ffpng__bitreader *b, struct ffpng__small_huff *h) {
 	uint32_t entry = h->fast[b->bitbuf & ((1u << FFPNG__SMALL_FAST_BITS) - 1)];
+
 	if(entry) {
-		uint32_t s = entry >> 9;
-		b->bitbuf >>= s;
-		b->bitcnt -= s;
-		return (int32_t)(entry & 511);
+		b->bitbuf >>= entry & 63;
+		b->bitcnt -= entry & 63;
+		return (int32_t)(entry >> 6);
+
 	}
+
 	uint32_t key = ffpng__bit_reverse16((uint32_t)(b->bitbuf & 0xffff), 16);
 	uint32_t s = FFPNG__SMALL_FAST_BITS + 1;
 	while((int32_t)key >= h->maxcode[s]) {
@@ -904,26 +908,31 @@ static inline void ffpng__copy_match(uint8_t *out, size_t pos, size_t distance, 
 	uint8_t *src = out + pos - distance;
 	uint8_t *dst = out + pos;
 	uint8_t *end = dst + length;
-	if(distance >= 32) {
-		_mm256_storeu_si256((__m256i *)dst, _mm256_loadu_si256((__m256i *)src));
-		for(size_t i = 32; i < length; i += 32) {
-			_mm256_storeu_si256((__m256i *)(dst + i), _mm256_loadu_si256((__m256i *)(src + i)));
-		}
 
-	} else if(distance >= 16) {
-		// COPY_PAD permits unconditional stores, and distance at least 16 keeps every source vector behind the write frontier.
-		_mm_storeu_si128((__m128i *)dst, _mm_loadu_si128((__m128i *)src));
-		for(size_t i = 16; i < length; i += 16) {
-			_mm_storeu_si128((__m128i *)(dst + i), _mm_loadu_si128((__m128i *)(src + i)));
-		}
+	if(distance >= 8) {
+		memcpy(dst, src, 8);
+		memcpy(dst + 8, src + 8, 8);
+		memcpy(dst + 16, src + 16, 8);
+		memcpy(dst + 24, src + 24, 8);
 
-	} else if(distance >= 8) {
-		// Distance at least eight keeps each word source behind the write frontier; overrun lands in COPY_PAD.
-		do {
-			memcpy(dst, src, 8);
-			src += 8;
-			dst += 8;
-		} while(dst < end);
+		if(length > 32) {
+			size_t i = 32;
+
+			if(distance >= 32) {
+				do {
+					_mm256_storeu_si256((__m256i *)(dst + i), _mm256_loadu_si256((__m256i *)(src + i)));
+					i += 32;
+
+				} while(i < length);
+
+			} else {
+				do {
+					memcpy(dst + i, src + i, 8);
+					i += 8;
+
+				} while(i < length);
+			}
+		}
 
 	} else if(distance == 1) {
 		memset(dst, src[0], length);
@@ -1085,13 +1094,24 @@ static inline int32_t ffpng__small_do_fixed_match(struct ffpng__bitreader *b, ui
 	if(b->bitcnt < 16) {
 		ffpng__refill(b);
 	}
-	uint32_t symbol = ffpng__bit_reverse16((uint32_t)b->bitbuf & 31, 5);
+
+	static uint32_t fixed_distance[32] = { // NOTE(peter): Reversed five-bit codes pack the base above four extra-bit count bits. Zero marks reserved codes.
+		0x00010, 0x01017, 0x00113, 0x1001b, 0x00051, 0x04019, 0x00415, 0x4001d,
+		0x00030, 0x02018, 0x00214, 0x2001c, 0x00092, 0x0801a, 0x00816, 0x00000,
+		0x00020, 0x01817, 0x00193, 0x1801b, 0x00071, 0x06019, 0x00615, 0x6001d,
+		0x00040, 0x03018, 0x00314, 0x3001c, 0x000d2, 0x0c01a, 0x00c16, 0x00000
+	};
+	uint32_t entry = fixed_distance[b->bitbuf & 31];
 	b->bitbuf >>= 5;
 	b->bitcnt -= 5;
-	if(symbol >= 30) {
+
+	if(!entry) {
 		return -1;
+
 	}
-	size_t distance = ffpng__dist_base[symbol] + ffpng__getbits(b, ffpng__dist_extra[symbol]);
+
+	size_t distance = (entry >> 4) + ffpng__getbits(b, entry & 15);
+
 	if(distance > *pos || *pos + length > outsize) {
 		return -1;
 	}
@@ -1922,32 +1942,45 @@ static int32_t ffpng__sink_consume(struct ffpng__sink *s, size_t pos, size_t win
 
 // [=]===^=[ ffpng__small_fixed_decode ]==============================================[=]
 static inline int32_t ffpng__small_fixed_decode(struct ffpng__bitreader *b) {
-	uint32_t key = ffpng__bit_reverse16((uint32_t)b->bitbuf & 511, 9);
-	uint32_t code = key >> 2;
-	uint32_t symbol;
-	uint32_t size;
-	if(code < 24) {
-		symbol = code + 256;
-		size = 7;
+	static uint16_t fixed[512] = { // NOTE(peter): RFC 1951 fixed codes indexed LSB first, with the shift count in the low six bits.
+		0x4007, 0x1408, 0x0408, 0x4608, 0x4407, 0x1c08, 0x0c08, 0x3009, 0x4207, 0x1808, 0x0808, 0x2809, 0x0008, 0x2008, 0x1008, 0x3809,
+		0x4107, 0x1608, 0x0608, 0x2409, 0x4507, 0x1e08, 0x0e08, 0x3409, 0x4307, 0x1a08, 0x0a08, 0x2c09, 0x0208, 0x2208, 0x1208, 0x3c09,
+		0x4087, 0x1508, 0x0508, 0x4708, 0x4487, 0x1d08, 0x0d08, 0x3209, 0x4287, 0x1908, 0x0908, 0x2a09, 0x0108, 0x2108, 0x1108, 0x3a09,
+		0x4187, 0x1708, 0x0708, 0x2609, 0x4587, 0x1f08, 0x0f08, 0x3609, 0x4387, 0x1b08, 0x0b08, 0x2e09, 0x0308, 0x2308, 0x1308, 0x3e09,
+		0x4047, 0x1488, 0x0488, 0x4688, 0x4447, 0x1c88, 0x0c88, 0x3109, 0x4247, 0x1888, 0x0888, 0x2909, 0x0088, 0x2088, 0x1088, 0x3909,
+		0x4147, 0x1688, 0x0688, 0x2509, 0x4547, 0x1e88, 0x0e88, 0x3509, 0x4347, 0x1a88, 0x0a88, 0x2d09, 0x0288, 0x2288, 0x1288, 0x3d09,
+		0x40c7, 0x1588, 0x0588, 0x4788, 0x44c7, 0x1d88, 0x0d88, 0x3309, 0x42c7, 0x1988, 0x0988, 0x2b09, 0x0188, 0x2188, 0x1188, 0x3b09,
+		0x41c7, 0x1788, 0x0788, 0x2709, 0x45c7, 0x1f88, 0x0f88, 0x3709, 0x43c7, 0x1b88, 0x0b88, 0x2f09, 0x0388, 0x2388, 0x1388, 0x3f09,
+		0x4007, 0x1448, 0x0448, 0x4648, 0x4407, 0x1c48, 0x0c48, 0x3089, 0x4207, 0x1848, 0x0848, 0x2889, 0x0048, 0x2048, 0x1048, 0x3889,
+		0x4107, 0x1648, 0x0648, 0x2489, 0x4507, 0x1e48, 0x0e48, 0x3489, 0x4307, 0x1a48, 0x0a48, 0x2c89, 0x0248, 0x2248, 0x1248, 0x3c89,
+		0x4087, 0x1548, 0x0548, 0x4748, 0x4487, 0x1d48, 0x0d48, 0x3289, 0x4287, 0x1948, 0x0948, 0x2a89, 0x0148, 0x2148, 0x1148, 0x3a89,
+		0x4187, 0x1748, 0x0748, 0x2689, 0x4587, 0x1f48, 0x0f48, 0x3689, 0x4387, 0x1b48, 0x0b48, 0x2e89, 0x0348, 0x2348, 0x1348, 0x3e89,
+		0x4047, 0x14c8, 0x04c8, 0x46c8, 0x4447, 0x1cc8, 0x0cc8, 0x3189, 0x4247, 0x18c8, 0x08c8, 0x2989, 0x00c8, 0x20c8, 0x10c8, 0x3989,
+		0x4147, 0x16c8, 0x06c8, 0x2589, 0x4547, 0x1ec8, 0x0ec8, 0x3589, 0x4347, 0x1ac8, 0x0ac8, 0x2d89, 0x02c8, 0x22c8, 0x12c8, 0x3d89,
+		0x40c7, 0x15c8, 0x05c8, 0x47c8, 0x44c7, 0x1dc8, 0x0dc8, 0x3389, 0x42c7, 0x19c8, 0x09c8, 0x2b89, 0x01c8, 0x21c8, 0x11c8, 0x3b89,
+		0x41c7, 0x17c8, 0x07c8, 0x2789, 0x45c7, 0x1fc8, 0x0fc8, 0x3789, 0x43c7, 0x1bc8, 0x0bc8, 0x2f89, 0x03c8, 0x23c8, 0x13c8, 0x3f89,
+		0x4007, 0x1408, 0x0408, 0x4608, 0x4407, 0x1c08, 0x0c08, 0x3049, 0x4207, 0x1808, 0x0808, 0x2849, 0x0008, 0x2008, 0x1008, 0x3849,
+		0x4107, 0x1608, 0x0608, 0x2449, 0x4507, 0x1e08, 0x0e08, 0x3449, 0x4307, 0x1a08, 0x0a08, 0x2c49, 0x0208, 0x2208, 0x1208, 0x3c49,
+		0x4087, 0x1508, 0x0508, 0x4708, 0x4487, 0x1d08, 0x0d08, 0x3249, 0x4287, 0x1908, 0x0908, 0x2a49, 0x0108, 0x2108, 0x1108, 0x3a49,
+		0x4187, 0x1708, 0x0708, 0x2649, 0x4587, 0x1f08, 0x0f08, 0x3649, 0x4387, 0x1b08, 0x0b08, 0x2e49, 0x0308, 0x2308, 0x1308, 0x3e49,
+		0x4047, 0x1488, 0x0488, 0x4688, 0x4447, 0x1c88, 0x0c88, 0x3149, 0x4247, 0x1888, 0x0888, 0x2949, 0x0088, 0x2088, 0x1088, 0x3949,
+		0x4147, 0x1688, 0x0688, 0x2549, 0x4547, 0x1e88, 0x0e88, 0x3549, 0x4347, 0x1a88, 0x0a88, 0x2d49, 0x0288, 0x2288, 0x1288, 0x3d49,
+		0x40c7, 0x1588, 0x0588, 0x4788, 0x44c7, 0x1d88, 0x0d88, 0x3349, 0x42c7, 0x1988, 0x0988, 0x2b49, 0x0188, 0x2188, 0x1188, 0x3b49,
+		0x41c7, 0x1788, 0x0788, 0x2749, 0x45c7, 0x1f88, 0x0f88, 0x3749, 0x43c7, 0x1b88, 0x0b88, 0x2f49, 0x0388, 0x2388, 0x1388, 0x3f49,
+		0x4007, 0x1448, 0x0448, 0x4648, 0x4407, 0x1c48, 0x0c48, 0x30c9, 0x4207, 0x1848, 0x0848, 0x28c9, 0x0048, 0x2048, 0x1048, 0x38c9,
+		0x4107, 0x1648, 0x0648, 0x24c9, 0x4507, 0x1e48, 0x0e48, 0x34c9, 0x4307, 0x1a48, 0x0a48, 0x2cc9, 0x0248, 0x2248, 0x1248, 0x3cc9,
+		0x4087, 0x1548, 0x0548, 0x4748, 0x4487, 0x1d48, 0x0d48, 0x32c9, 0x4287, 0x1948, 0x0948, 0x2ac9, 0x0148, 0x2148, 0x1148, 0x3ac9,
+		0x4187, 0x1748, 0x0748, 0x26c9, 0x4587, 0x1f48, 0x0f48, 0x36c9, 0x4387, 0x1b48, 0x0b48, 0x2ec9, 0x0348, 0x2348, 0x1348, 0x3ec9,
+		0x4047, 0x14c8, 0x04c8, 0x46c8, 0x4447, 0x1cc8, 0x0cc8, 0x31c9, 0x4247, 0x18c8, 0x08c8, 0x29c9, 0x00c8, 0x20c8, 0x10c8, 0x39c9,
+		0x4147, 0x16c8, 0x06c8, 0x25c9, 0x4547, 0x1ec8, 0x0ec8, 0x35c9, 0x4347, 0x1ac8, 0x0ac8, 0x2dc9, 0x02c8, 0x22c8, 0x12c8, 0x3dc9,
+		0x40c7, 0x15c8, 0x05c8, 0x47c8, 0x44c7, 0x1dc8, 0x0dc8, 0x33c9, 0x42c7, 0x19c8, 0x09c8, 0x2bc9, 0x01c8, 0x21c8, 0x11c8, 0x3bc9,
+		0x41c7, 0x17c8, 0x07c8, 0x27c9, 0x45c7, 0x1fc8, 0x0fc8, 0x37c9, 0x43c7, 0x1bc8, 0x0bc8, 0x2fc9, 0x03c8, 0x23c8, 0x13c8, 0x3fc9
+	};
+	uint32_t entry = fixed[b->bitbuf & 511];
+	b->bitbuf >>= entry & 63;
+	b->bitcnt -= entry & 63;
+	return (int32_t)(entry >> 6);
 
-	} else {
-		code = key >> 1;
-		if(code < 192) {
-			symbol = code - 48;
-			size = 8;
-
-		} else if(code < 200) {
-			symbol = code + 88;
-			size = 8;
-
-		} else {
-			symbol = key - 256;
-			size = 9;
-		}
-	}
-	b->bitbuf >>= size;
-	b->bitcnt -= size;
-	return (int32_t)symbol;
 }
 
 // [=]===^=[ ffpng__inflate_small_dynamic_tables ]====================================[=]
@@ -2108,7 +2141,7 @@ static int32_t ffpng__inflate_small_dynamic_block(struct ffpng__bitreader *b, st
 }
 
 // [=]===^=[ ffpng__inflate_small_stream ]============================================[=]
-__attribute__((noinline, aligned(512)))
+__attribute__((noinline, aligned(512), flatten))
 static int32_t ffpng__inflate_small_stream(uint8_t *in, size_t inlen, uint8_t *out, size_t outsize) {
 	struct ffpng__bitreader b = { in + 2, in + inlen, 0, 0 };
 	size_t outpos = 0;
@@ -2474,10 +2507,10 @@ static int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, struct 
 							ffpng__refill_values(&in, end, &bitbuf, &bitcnt);
 
 						} else {
-							// NOTE(peter): At least 44 bits remain, enough for a 17-bit length and a 22-bit direct distance.
 							bitbuf = bits2;
 							bitcnt -= e1;
 							e1 = e2;
+							ffpng__refill_values(&in, end, &bitbuf, &bitcnt);
 
 						}
 					}
@@ -2508,6 +2541,8 @@ static int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, struct 
 						bitbuf >>= count;
 						bitcnt -= de;
 						distance = (de >> 16) + (_bzhi_u64(saved, count) >> code_bits);
+						e1 = lit->comb[bitbuf & ((1u << FFPNG__FAST12_BITS) - 1)]; // NOTE(peter): A direct match consumes at most 17 + 22 of at least 56 bits, leaving the next 12-bit key intact.
+						ffpng__refill_values(&in, end, &bitbuf, &bitcnt);
 
 					} else {
 						bitcnt = (uint8_t)bitcnt;
@@ -2523,14 +2558,16 @@ static int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, struct 
 						in = b->in;
 						bitbuf = b->bitbuf;
 						bitcnt = b->bitcnt;
+						ffpng__refill_values(&in, end, &bitbuf, &bitcnt);
+						e1 = lit->comb[bitbuf & ((1u << FFPNG__FAST12_BITS) - 1)];
+
 					}
+
 					if(distance > pos || pos + length > outsize) {
 						*outpos = pos;
 						return -1;
 					}
-					// Preloading after distance consumption overlaps next-iteration setup with match-copy store latency.
-					ffpng__refill_values(&in, end, &bitbuf, &bitcnt);
-					e1 = lit->comb[bitbuf & ((1u << FFPNG__FAST12_BITS) - 1)];
+
 					ffpng__copy_match(out, pos, distance, length);
 					pos += length;
 				}
@@ -2739,6 +2776,7 @@ static int32_t ffpng__inflate_large_stream(uint8_t *in, size_t inlen, uint8_t *o
 	struct ffpng__bitreader b = { in + 2, in + inlen, 0, 0 };
 	struct ffpng__huff lit, dist;
 	uint32_t fixed = 0;
+	uint32_t small_blocks = 0;
 	size_t outpos = 0;
 
 	for(;;) {
@@ -2767,8 +2805,19 @@ static int32_t ffpng__inflate_large_stream(uint8_t *in, size_t inlen, uint8_t *o
 				outpos += remaining;
 			}
 
+		} else if(btype == 1 && small_blocks) { // NOTE(peter): Short alternating blocks cannot amortize rebuilding the fixed tables.
+			size_t start = outpos;
+
+			if(ffpng__inflate_small_fixed_block(&b, out, outsize, &outpos)) {
+				return -1;
+
+			}
+
+			small_blocks = outpos - start < FFPNG__BIG_MIN;
+
 		} else if(btype == 1 || btype == 2) {
 			uint32_t literal_only = 0;
+			size_t start = outpos;
 
 			if(btype == 1) {
 				if(!fixed) {
@@ -2788,7 +2837,10 @@ static int32_t ffpng__inflate_large_stream(uint8_t *in, size_t inlen, uint8_t *o
 
 			if(ffpng__inflate_block(&b, &lit, &dist, out, outsize, &outpos, big, sink, literal_only)) {
 				return -1;
+
 			}
+
+			small_blocks = btype == 2 && outpos - start < FFPNG__BIG_MIN;
 
 		} else {
 			return -1;
