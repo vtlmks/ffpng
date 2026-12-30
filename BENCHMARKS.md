@@ -20,6 +20,7 @@ used intel_pstate. The corpus was identical on all three machines.
 | Setting | Value |
 |---------|-------|
 | Corpus | QOI benchmark suite, 2,848 PNGs in 13 categories |
+| ffpng | `fd498d0` |
 | C compiler | GCC 16.2.0 |
 | Rust compiler | 1.98.0-nightly (`c1b22f44c`, 2026-06-17) |
 | image-png | Unmodified 0.18.1, submodule commit `4ab5484` |
@@ -53,24 +54,25 @@ The harness also records minimum times.
 ### Throughput by category
 
 Throughput is in megapixels per second. Each ratio is ffpng throughput divided
-by image-png throughput on the same CPU.
+by image-png throughput on the same CPU. The ratios use unrounded geometric
+means. ffpng had a lower median decode time on all 2,848 images on each CPU.
 
 | Category | Images | 9950X3D ffpng | image-png | Ratio | 7950X ffpng | image-png | Ratio | i5-11500 ffpng | image-png | Ratio |
 |----------|-------:|--------------:|----------:|------:|------------:|----------:|------:|--------------:|----------:|------:|
-| **Overall** | **2848** | **700.8** | **394.5** | **1.776** | **655.8** | **398.3** | **1.646** | **469.6** | **297.7** | **1.578** |
-| photo_tecnick | 100 | 425.0 | 310.9 | 1.367 | 411.4 | 270.6 | 1.520 | 309.5 | 231.5 | 1.337 |
-| textures_photo | 20 | 274.2 | 199.7 | 1.373 | 267.2 | 195.1 | 1.370 | 202.6 | 151.3 | 1.339 |
-| photo_wikipedia | 49 | 298.7 | 210.1 | 1.422 | 300.3 | 208.2 | 1.442 | 223.1 | 161.9 | 1.379 |
-| textures_pk | 1002 | 792.8 | 533.8 | 1.485 | 696.3 | 481.0 | 1.447 | 520.2 | 370.8 | 1.403 |
-| photo_kodak | 24 | 304.5 | 196.9 | 1.546 | 293.7 | 194.0 | 1.514 | 221.6 | 152.6 | 1.453 |
-| textures_pk02 | 235 | 353.4 | 211.2 | 1.673 | 346.9 | 223.0 | 1.556 | 250.8 | 168.9 | 1.485 |
-| textures_pk01 | 113 | 438.1 | 256.0 | 1.712 | 429.9 | 270.2 | 1.591 | 289.6 | 199.1 | 1.455 |
-| textures_plants | 60 | 517.8 | 301.3 | 1.719 | 497.0 | 325.8 | 1.525 | 375.3 | 243.1 | 1.544 |
-| icon_64 | 213 | 518.0 | 295.3 | 1.754 | 472.1 | 297.0 | 1.590 | 341.7 | 224.6 | 1.521 |
-| pngimg | 187 | 787.4 | 374.6 | 2.102 | 758.9 | 413.8 | 1.834 | 542.2 | 301.1 | 1.801 |
-| screenshot_game | 618 | 830.9 | 392.6 | 2.117 | 789.9 | 432.4 | 1.827 | 569.2 | 311.4 | 1.828 |
-| screenshot_web | 14 | 1484.4 | 592.7 | 2.504 | 1366.7 | 559.7 | 2.442 | 927.8 | 497.0 | 1.867 |
-| icon_512 | 213 | 1527.5 | 529.5 | 2.885 | 1627.3 | 652.2 | 2.495 | 899.7 | 430.1 | 2.092 |
+| **Overall** | **2848** | **800.8** | **393.8** | **2.034** | **734.1** | **398.7** | **1.841** | **523.0** | **297.1** | **1.760** |
+| photo_tecnick | 100 | 478.2 | 310.1 | 1.542 | 443.3 | 270.4 | 1.640 | 312.2 | 231.4 | 1.349 |
+| textures_pk | 1002 | 841.1 | 535.0 | 1.572 | 731.1 | 483.0 | 1.514 | 546.5 | 369.6 | 1.478 |
+| textures_photo | 20 | 320.5 | 198.0 | 1.618 | 310.3 | 195.7 | 1.585 | 232.6 | 151.0 | 1.540 |
+| photo_wikipedia | 49 | 347.5 | 208.7 | 1.665 | 339.8 | 207.6 | 1.637 | 248.1 | 161.5 | 1.536 |
+| icon_64 | 213 | 553.4 | 297.9 | 1.858 | 487.4 | 299.0 | 1.630 | 351.2 | 224.3 | 1.566 |
+| textures_pk01 | 113 | 536.4 | 254.3 | 2.110 | 504.5 | 269.3 | 1.873 | 340.6 | 198.6 | 1.715 |
+| textures_plants | 60 | 634.9 | 298.7 | 2.126 | 600.8 | 325.8 | 1.844 | 445.5 | 242.4 | 1.838 |
+| photo_kodak | 24 | 445.2 | 197.0 | 2.260 | 403.9 | 192.3 | 2.101 | 300.5 | 152.2 | 1.974 |
+| textures_pk02 | 235 | 486.8 | 209.6 | 2.323 | 449.1 | 222.4 | 2.019 | 335.0 | 168.3 | 1.990 |
+| pngimg | 187 | 928.3 | 370.5 | 2.505 | 882.9 | 412.2 | 2.142 | 623.8 | 300.5 | 2.076 |
+| screenshot_game | 618 | 990.7 | 390.8 | 2.535 | 929.2 | 433.1 | 2.145 | 664.3 | 310.8 | 2.138 |
+| screenshot_web | 14 | 1530.9 | 589.8 | 2.596 | 1396.9 | 560.3 | 2.493 | 936.2 | 496.9 | 1.884 |
+| icon_512 | 213 | 1715.4 | 527.6 | 3.251 | 1807.8 | 647.1 | 2.794 | 972.8 | 431.0 | 2.257 |
 
 Run `python3 chart.py` with Matplotlib installed to regenerate both README
 charts from this table.
@@ -127,13 +129,13 @@ The machines, compiler and boost settings match the [boost-enabled comparison](#
 
 | Image | 9950X3D ffpng | Blend2D | 7950X ffpng | Blend2D | i5-11500 ffpng | Blend2D |
 |-------|--------------:|--------:|------------:|--------:|--------------:|--------:|
-| dice | 0.9298 | 1.7975 | 0.9420 | 1.5356 | 1.3285 | 2.1565 |
-| edgecase | 0.0073 | 0.0336 | 0.0081 | 0.0296 | 0.0112 | 0.0344 |
-| kodim10 | 1.4913 | 1.9127 | 1.4986 | 1.7345 | 2.1194 | 2.4002 |
-| kodim23 | 1.3505 | 1.6471 | 1.3528 | 1.6449 | 1.8646 | 2.2511 |
-| qoi_logo | 0.0500 | 0.1258 | 0.0546 | 0.0718 | 0.0815 | 0.0982 |
-| testcard | 0.0372 | 0.0667 | 0.0412 | 0.0560 | 0.0629 | 0.0811 |
-| wikipedia_008 | 2.4566 | 3.3148 | 2.4891 | 3.2070 | 3.3740 | 4.4849 |
+| dice | 0.9413 | 1.7962 | 0.9254 | 1.5145 | 1.3218 | 2.1642 |
+| edgecase | 0.0069 | 0.0336 | 0.0075 | 0.0295 | 0.0126 | 0.0340 |
+| kodim10 | 1.1649 | 1.9193 | 1.2172 | 1.7291 | 1.7238 | 2.3973 |
+| kodim23 | 1.0353 | 1.6544 | 1.0788 | 1.6439 | 1.4713 | 2.2474 |
+| qoi_logo | 0.0469 | 0.0793 | 0.0519 | 0.0712 | 0.0782 | 0.1004 |
+| testcard | 0.0340 | 0.0666 | 0.0376 | 0.0558 | 0.0600 | 0.0821 |
+| wikipedia_008 | 2.2214 | 3.3100 | 2.3388 | 3.1880 | 3.3702 | 4.4884 |
 
 The total is the sum of the seven means. Cycles per pixel are summed
 user-mode core cycles divided by all pixels across the five iterations.
@@ -143,12 +145,12 @@ even at constant core frequency.
 
 | CPU | Decoder | Total ms | Cycles/pixel | User cycles/ns |
 |-----|---------|---------:|-------------:|---------------:|
-| 9950X3D | ffpng | 6.3227 | 14.828 | 5.711 |
-| 9950X3D | Blend2D-PNG | 8.8982 | 20.346 | 5.568 |
-| 7950X | ffpng | 6.3864 | 14.578 | 5.559 |
-| 7950X | Blend2D-PNG | 8.2794 | 18.459 | 5.430 |
-| i5-11500 | ffpng | 8.8422 | 16.651 | 4.586 |
-| i5-11500 | Blend2D-PNG | 11.5065 | 20.868 | 4.417 |
+| 9950X3D | ffpng | 5.4506 | 12.768 | 5.705 |
+| 9950X3D | Blend2D-PNG | 8.8594 | 20.278 | 5.574 |
+| 7950X | ffpng | 5.6573 | 13.007 | 5.599 |
+| 7950X | Blend2D-PNG | 8.2320 | 18.455 | 5.460 |
+| i5-11500 | ffpng | 8.0380 | 15.146 | 4.589 |
+| i5-11500 | Blend2D-PNG | 11.5139 | 20.871 | 4.414 |
 
 ### Allocation behavior on the Kodak images
 
@@ -190,7 +192,7 @@ the corpus, 43.0 million of 153.2 million fast-path matches qualified. A
 single lookup then supplies the literal, the length base and the bit counts
 needed to start decoding the distance.
 
-The [full PNG comparison](#current-image-png-comparison) used two builds
+The original fusion experiment used the [full PNG benchmark](#current-image-png-comparison) with two builds
 that differed only in fusion and the associated changes to Huffman table
 construction, including skipping empty code-length groups. Both passed
 all 2,848 images. Changes below use unrounded geometric means.

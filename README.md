@@ -1,21 +1,25 @@
 # ffpng
 
 **[ffpng.h](ffpng.h)** is a single-header C99 PNG decoder for x86-64 with AVX2.
-On the 2,848 PNGs in the QOI benchmark suite, ffpng delivers **57.8% to 77.6%
-higher throughput** than image-rs/image-png 0.18.1 with portable SIMD enabled.
-It leads in all 13 categories on all three CPUs.
+On the Ryzen 9 9950X3D, ffpng delivers **2.034× the throughput** of
+image-rs/image-png 0.18.1 with portable SIMD enabled. On all three CPUs,
+ffpng had the lower median decode time for **every one of the 2,848 PNGs**
+in the QOI benchmark suite.
 
 | CPU | ffpng MP/s | image-png MP/s | ffpng advantage |
 |-----|-----------:|---------------:|----------------:|
-| Ryzen 9 9950X3D | **700.8** | 394.5 | **+77.6%** |
-| Ryzen 9 7950X | **655.8** | 398.3 | **+64.6%** |
-| Core i5-11500 | **469.6** | 297.7 | **+57.8%** |
+| Ryzen 9 9950X3D | **800.8** | 393.8 | **+103.4%** |
+| Ryzen 9 7950X | **734.1** | 398.7 | **+84.1%** |
+| Core i5-11500 | **523.0** | 297.1 | **+76.0%** |
 
 Throughput is the geometric mean of per-image median decode rates in
-megapixels per second. With CPU boost enabled, ffpng was faster on all
-2,848 files on the 9950X3D and i5-11500 and on 2,838 files on the 7950X.
+megapixels per second. Each PNG carries the same weight, regardless of size.
 
 ## ffpng vs image-png
+
+On the 9950X3D, ffpng more than doubled throughput in eight of the 13
+categories. The smallest lead was on Tecnick photos (1.542×) and the
+largest was on 512 × 512 icons (3.251×).
 
 <picture>
 	<source media="(prefers-color-scheme: dark)" srcset="charts/throughput-advantage.png">
@@ -23,9 +27,11 @@ megapixels per second. With CPU boost enabled, ffpng was faster on all
 	<img src="charts/throughput-advantage-light.png" alt="Throughput and percentage advantage over image-png by category on the 9950X3D, 7950X and i5-11500">
 </picture>
 
-All three machines ran the same x86-64-v3 executable on 2026-12-30.
-The [category results](BENCHMARKS.md#throughput-by-category)
+All three machines ran the same x86-64-v3 executable with CPU boost enabled
+on 2026-12-30. The [category results](BENCHMARKS.md#throughput-by-category)
 give throughput, ratios and image counts for each CPU.
+
+## Correctness and timing
 
 Both decoders passed all 2,848 images on each CPU, with ffpng's output
 matching the image-png oracle byte for byte after conversion to canonical RGBA8.
@@ -40,14 +46,16 @@ stb_image led to a fix for a `tRNS` bug that left matching grayscale and RGB
 pixels opaque.
 
 The comparison times native-channel decoding and output allocation, excluding
-file I/O, correctness checks, and final output destruction. Each decoder gets
+file I/O, correctness checks and final output destruction. Each decoder gets
 50 ms per image, with 5 to 2,000 iterations. GCC 16.2.0 builds ffpng and Rust
-1.98.0-nightly builds image-png. The separate [seven-image comparison](BENCHMARKS.md#paired-qoi-and-png-benchmark)
-includes conversion to PRGB32 and output release. In that test ffpng used
-14.83, 14.58 and 16.65 user cycles per pixel on the 9950X3D, 7950X and
-i5-11500, respectively. Effective rates were 5.71, 5.56 and 4.59 user
-cycles per elapsed nanosecond. The full-corpus benchmark measures elapsed
+1.98.0-nightly builds image-png. The full-corpus benchmark measures elapsed
 time only.
+
+The separate [seven-image comparison](BENCHMARKS.md#paired-qoi-and-png-benchmark)
+includes conversion to PRGB32 and output release. In that test ffpng used
+12.77, 13.01 and 15.15 user cycles per pixel on the 9950X3D, 7950X and
+i5-11500, respectively. Effective rates were 5.70, 5.60 and 4.59 user
+cycles per elapsed nanosecond.
 
 The project began as a comparison against image-png, which image-rs described
 as the "fastest PNG decoder in the world." Its June 2026 benchmark reported a
@@ -163,32 +171,53 @@ Define all three macros before including the implementation.
 
 ## Why it is fast
 
-When the inflated data spans at least 4 KiB, one Huffman lookup can decode
-a literal and the length of the following match. Storing the length base
-minus three frees a byte for the literal, keeping the table at 16 KiB.
-Literal-only blocks can return three bytes per lookup. Smaller streams use
-compact tables to reduce setup cost.
+**DEFLATE.** Each Huffman lookup determines where the next one starts.
+ffpng reduces the number of dependent lookups by decoding up to three
+literals at once in literal-only blocks. In mixed blocks, a 16 KiB table
+can return two literals or [a literal and a match length](BENCHMARKS.md#literal-and-length-fusion).
+Two low padding bits in the bit reader let a mask turn the next 12 bits
+directly into a byte offset for a four-byte entry. The entry records the
+literal count explicitly, so every byte value can appear in a pair.
 
-On the 9950X3D, [isolated inflate](BENCHMARKS.md#literal-and-length-fusion)
-fell from 2.496 to 2.391 cycles per output byte. In the same test,
-libdeflate 1.27 used 2.619 cycles per byte. The fused loop avoided about
-52,800 branch misses per decode of `kodim16.png`. On images with few
-eligible pairs, the extra work per match can cost more than it saves.
+When the Huffman codes favor short matches, ffpng can instead decode the
+length and distance codes together. A separate control byte tells the
+decoder how far to advance, so the next lookup can start while the current
+match is copied. The decoder uses the code lengths and stream size to
+decide when building the wider table is worth the setup cost. Streams
+smaller than 4 KiB after inflation use compact tables.
 
-SIMD filters process channels in parallel. Sub computes four pixels' prefix sums
-before adding the preceding group's carry. RGB/RGBA Average carries the
-complemented left pixel, reducing the recurrence to a rounded average and a
-byte subtraction. RGB/RGBA Paeth adds the residual to the predictor candidates
-before selection, so the final blend feeds the next pixel directly. Zero
-residuals can copy the row above when the left and upper-left pixels match.
-CRC-32 uses four independent PCLMULQDQ accumulators and combines them with
-parallel 48-, 32- and 16-byte folds.
+In an earlier [isolated inflate test](BENCHMARKS.md#literal-and-length-fusion)
+on the 9950X3D, combining literals and lengths reduced the cost from
+2.496 to 2.391 cycles per output byte. The same test measured 2.619 for
+libdeflate 1.27. On `kodim16.png`, fusion avoided about 52,800 branch
+misses per decode. On web screenshots, only 3% of fast-path matches qualified and
+the extra work per match reduced throughput.
 
-A single IDAT payload is read directly from the PNG. Large eight-bit images
-that need no conversion can reuse the output for inflate and compact each
-row in place. Non-interlaced streams above 16 MiB process rows in chunks.
-The [technical notes](TECHNICAL.md) explain the algorithms, dependency chains,
-buffer reuse, and remaining bottlenecks.
+**Row reconstruction.** Large eight-bit images that need no conversion
+can share one buffer for inflate and output. Each leading filter byte
+increases the gap between the inflated data and its packed destination
+by one byte. Reconstructing pixels directly at their final addresses
+eliminates a separate copy of each filtered row.
+
+RGB and RGBA Sub compute four pixels' prefix sums before adding the
+preceding group's carry. Average carries the complemented left pixel,
+reducing the recurrence to a rounded average and a byte subtraction.
+Paeth adds the residual to the predictor candidates before selection.
+For groups with zero residuals, it can copy the row above when the left
+and upper-left pixels match. If all the pixels above equal the upper-left
+pixel, it can repeat the left pixel instead.
+
+**Palette expansion.** For 1-, 2- and 4-bit indexed PNGs, each color
+channel fits in a 16-byte lookup table. Byte shuffles turn 16 unpacked
+indices into 16 RGB or RGBA pixels at a time.
+
+**Input and streaming.** ffpng reads a single IDAT payload directly from
+the PNG. CRC-32 uses four independent PCLMULQDQ accumulators and combines
+them with parallel 48-, 32- and 16-byte folds. For non-interlaced
+images above 16 MiB of filtered data, ffpng can reconstruct rows during
+inflate once they fall outside the 32 KiB match window. The
+[technical notes](TECHNICAL.md) cover CRC-32 folding, streaming,
+scratch storage and the remaining dependency chains.
 
 ## Run the comparisons
 
