@@ -1,23 +1,29 @@
 # ffpng
 
-**[ffpng.h](ffpng.h)** is a single-header C99 PNG decoder for x86-64 with AVX2.
-On the Ryzen 9 9950X3D, ffpng delivers **2.034× the throughput** of
-image-rs/image-png 0.18.1 with portable SIMD enabled. On all three CPUs,
-ffpng had the lower median decode time for **every one of the 2,848 PNGs**
-in the QOI benchmark suite.
+ffpng is a single-header C99 PNG decoder for x86-64. On a Ryzen 9 9950X3D,
+image-rs/image-png 0.18.1 reached 395.3 MP/s on the QOI benchmark suite
+with experimental SIMD enabled. ffpng reached **587.6 MP/s**, a **48.7%**
+lead. It won all 13 categories and decoded **2,845 of 2,848 PNGs** faster.
 
-| CPU | ffpng MP/s | image-png MP/s | ffpng advantage |
+**That was the [strictly scalar version of ffpng](ffpng_scalar.h).**
+
+And the other three PNGs? The [AVX2 version](ffpng.h) won those too.
+It delivered **2.034× the throughput** of image-png on the 9950X3D and
+had the lower median decode time on **all 2,848 images on all three CPUs**.
+
+| CPU | ffpng AVX2 MP/s | image-png MP/s | ffpng advantage |
 |-----|-----------:|---------------:|----------------:|
 | Ryzen 9 9950X3D | **800.8** | 393.8 | **+103.4%** |
 | Ryzen 9 7950X | **734.1** | 398.7 | **+84.1%** |
 | Core i5-11500 | **523.0** | 297.1 | **+76.0%** |
 
-Throughput is the geometric mean of per-image median decode rates in
-megapixels per second. Each PNG carries the same weight, regardless of size.
+Each run measured image-png with experimental SIMD enabled. Throughput is
+the geometric mean of per-image median decode rates in megapixels per second.
+Each PNG carries the same weight.
 
 ## ffpng vs image-png
 
-On the 9950X3D, ffpng more than doubled throughput in eight of the 13
+On the 9950X3D, the AVX2 version more than doubled throughput in eight of the 13
 categories. The smallest lead was on Tecnick photos (1.542×) and the
 largest was on 512 × 512 icons (3.251×).
 
@@ -33,8 +39,19 @@ give throughput, ratios and image counts for each CPU.
 
 ## Correctness and timing
 
-Both decoders passed all 2,848 images on each CPU, with ffpng's output
-matching the image-png oracle byte for byte after conversion to canonical RGBA8.
+For the strict scalar run, GCC 16.2.0 compiled `ffpng_scalar.h` with
+`-fno-tree-vectorize -mgeneral-regs-only`. Disassembly showed **zero SIMD
+instructions** in the ffpng decoder object and SIMD instructions in image-png's
+row filters. The scalar build still uses BMI and BMI2. Standard libc memory
+routines may use SIMD.
+
+Allowing GCC to auto-vectorize the same header raised throughput by **1.4%**
+to 595.8 MP/s. In that run, image-png reached 393.2 MP/s and ffpng won
+2,846 of 2,848 images.
+
+Both scalar comparisons ran on the 9950X3D with boost enabled and one thread
+pinned to logical CPU 9. All three ffpng builds matched the image-png oracle
+byte for byte on all 2,848 images after conversion to canonical RGBA8.
 On the 9950X3D, caller-allocated output also matched the native pixels from
 `ffpng_decode()` on every image.
 A separate [one-pixel RGB regression](BENCHMARKS.md#rgb-average-row-boundary-regression)
@@ -45,11 +62,11 @@ under ASan and UBSan with no sanitizer findings. Differential testing against
 stb_image led to a fix for a `tRNS` bug that left matching grayscale and RGB
 pixels opaque.
 
-The comparison times native-channel decoding and output allocation, excluding
+Each comparison times native-channel decoding and output allocation, excluding
 file I/O, correctness checks and final output destruction. Each decoder gets
-50 ms per image, with 5 to 2,000 iterations. GCC 16.2.0 builds ffpng and Rust
-1.98.0-nightly builds image-png. The full-corpus benchmark measures elapsed
-time only.
+50 ms per image, with 5 to 2,000 iterations. Rust 1.98.0-nightly builds
+image-png with the [`unstable` feature](ext/shim/Cargo.toml) and
+`target-cpu=x86-64-v3`. The full-corpus benchmark measures elapsed time only.
 
 The separate [seven-image comparison](BENCHMARKS.md#paired-qoi-and-png-benchmark)
 includes conversion to PRGB32 and output release. In that test ffpng used
@@ -224,8 +241,21 @@ scratch storage and the remaining dependency chains.
 The benchmark harness is separate from the library. It requires Rust nightly
 and the reference decoder development libraries listed in [BENCHMARKS.md](BENCHMARKS.md).
 
+The strict scalar comparison uses GCC and the same image-png build as the
+AVX2 comparison.
+
 ```sh
 git submodule update --init
+FFPNG_SCALAR=strict ./build.sh
+chrt --other 0 taskset -c 9 ./build/bench-scalar-strict --decoder image-png,ffpng --min-time-ms 50 --csv scalar.csv images
+python3 analyze.py scalar.csv
+```
+
+For the auto-vectorized run, replace `strict` with `auto` in the build
+command and executable name. Use a separate CSV to keep both results.
+The default build uses the AVX2 decoder.
+
+```sh
 ./build.sh
 chrt --other 0 taskset -c 9 ./bench --decoder image-png,ffpng --min-time-ms 50 --csv results.csv images
 python3 analyze.py results.csv

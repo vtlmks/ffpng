@@ -28,12 +28,27 @@ fi
 # Reference decoder: ffpng front-end + libdeflate inflate (includes ffpng.h, so
 # same DECFLAGS). Built alongside ffpng to isolate the inflate engine.
 cc $DECFLAGS -c ldpng.c -o ldpng.o
-cc $DECFLAGS "$@" -D_POSIX_C_SOURCE=200809L -c bench.c -o bench.o
+bench=bench
+scalar=
+if [ -n "${FFPNG_SCALAR:-}" ]; then
+	case "$FFPNG_SCALAR" in
+		auto) flags= ;;
+		strict) flags="-fno-tree-vectorize -mgeneral-regs-only" ;;
+		*) echo "FFPNG_SCALAR must be auto or strict" >&2; exit 1 ;;
+	esac
+	mkdir -p build
+	bench=build/bench-scalar-$FFPNG_SCALAR
+	scalar=build/ffpng-scalar-$FFPNG_SCALAR.o
+	cc $DECFLAGS $flags -DFFPNG_IMPLEMENTATION -x c -c ffpng_scalar.h -o "$scalar"
+	set -- "$@" -DFFPNG_BENCH_SCALAR
+fi
+
+cc $DECFLAGS "$@" -D_POSIX_C_SOURCE=200809L -c bench.c -o "$bench.o"
 set --
 if [ -n "${BLEND2D_DIR:-}" ]; then
 	set -- "$BLEND2D_DIR/build-ffpng/libblend2d.a" -lstdc++
 fi
 
-cc -no-pie -Wl,--gc-sections -o bench bench.o ldpng.o \
+cc -no-pie -Wl,--gc-sections -o "$bench" "$bench.o" $scalar ldpng.o \
 	ext/shim/target/release/libimagepng_shim.a \
 	"$@" -lpng -lz -lm -lpthread -ldl -ldeflate -lspng

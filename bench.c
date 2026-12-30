@@ -29,9 +29,13 @@
 #include <blend2d/blend2d.h>
 #endif
 
+#ifdef FFPNG_BENCH_SCALAR
+#include "ffpng_scalar.h"
+#else
 #define FFPNG_IMPLEMENTATION
 #include "ffpng.h"
 #undef FFPNG_IMPLEMENTATION
+#endif
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsign-compare"
