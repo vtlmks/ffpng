@@ -184,6 +184,25 @@ static uint8_t ffpng__dist_extra[30] = {
 	0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 };
 
+static uint8_t ffpng__reverse[256] = {
+	0, 128, 64, 192, 32, 160, 96, 224, 16, 144, 80, 208, 48, 176, 112, 240,
+	8, 136, 72, 200, 40, 168, 104, 232, 24, 152, 88, 216, 56, 184, 120, 248,
+	4, 132, 68, 196, 36, 164, 100, 228, 20, 148, 84, 212, 52, 180, 116, 244,
+	12, 140, 76, 204, 44, 172, 108, 236, 28, 156, 92, 220, 60, 188, 124, 252,
+	2, 130, 66, 194, 34, 162, 98, 226, 18, 146, 82, 210, 50, 178, 114, 242,
+	10, 138, 74, 202, 42, 170, 106, 234, 26, 154, 90, 218, 58, 186, 122, 250,
+	6, 134, 70, 198, 38, 166, 102, 230, 22, 150, 86, 214, 54, 182, 118, 246,
+	14, 142, 78, 206, 46, 174, 110, 238, 30, 158, 94, 222, 62, 190, 126, 254,
+	1, 129, 65, 193, 33, 161, 97, 225, 17, 145, 81, 209, 49, 177, 113, 241,
+	9, 137, 73, 201, 41, 169, 105, 233, 25, 153, 89, 217, 57, 185, 121, 249,
+	5, 133, 69, 197, 37, 165, 101, 229, 21, 149, 85, 213, 53, 181, 117, 245,
+	13, 141, 77, 205, 45, 173, 109, 237, 29, 157, 93, 221, 61, 189, 125, 253,
+	3, 131, 67, 195, 35, 163, 99, 227, 19, 147, 83, 211, 51, 179, 115, 243,
+	11, 139, 75, 203, 43, 171, 107, 235, 27, 155, 91, 219, 59, 187, 123, 251,
+	7, 135, 71, 199, 39, 167, 103, 231, 23, 151, 87, 215, 55, 183, 119, 247,
+	15, 143, 79, 207, 47, 175, 111, 239, 31, 159, 95, 223, 63, 191, 127, 255
+};
+
 static uint8_t ffpng__clcidx[19] = {
 	16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
 };
@@ -367,11 +386,8 @@ static inline uint32_t ffpng__getbits(struct ffpng__bitreader *b, uint32_t n) {
 
 // [=]===^=[ ffpng__bit_reverse16 ]===================================================[=]
 static inline uint32_t ffpng__bit_reverse16(uint32_t v, uint32_t bits) {
-	v = ((v & 0xaaaa) >> 1) | ((v & 0x5555) << 1);
-	v = ((v & 0xcccc) >> 2) | ((v & 0x3333) << 2);
-	v = ((v & 0xf0f0) >> 4) | ((v & 0x0f0f) << 4);
-	v = ((v & 0xff00) >> 8) | ((v & 0x00ff) << 8);
-	return v >> (16 - bits);
+	return ((ffpng__reverse[v & 255] << 8) | ffpng__reverse[v >> 8]) >> (16 - bits);
+
 }
 
 // [=]===^=[ ffpng__huff_build_tables ]===============================================[=]
@@ -380,7 +396,7 @@ __attribute__((always_inline))
 static inline int32_t ffpng__huff_build_tables(struct ffpng__huff *h, uint8_t *lengths, uint32_t num, uint32_t mode, uint32_t *pairs, struct ffpng__whole *offsets) {
 	uint32_t sizes[17] = { 0 };
 	uint32_t next_code[16];
-	uint32_t next_rev[10];
+
 	if(mode != 1) {
 		memset(h->fast, 0, sizeof(h->fast));
 	}
@@ -439,33 +455,27 @@ static inline int32_t ffpng__huff_build_tables(struct ffpng__huff *h, uint8_t *l
 		k += sizes[i];
 	}
 	h->maxcode[16] = 0x10000;
-	if(mode != 1) {
-		for(uint32_t i = 1; i <= FFPNG__FAST_BITS; ++i) {
-			if(sizes[i]) {
-				next_rev[i] = ffpng__bit_reverse16(next_code[i], i);
-			}
-		}
-	}
 
 	if(mode != 1) {
 		for(uint32_t i = 0; i < num; ++i) {
 			uint32_t s = lengths[i];
 			if(s) {
+				uint32_t cw = next_code[s]++;
+				uint32_t key = ffpng__bit_reverse16(cw, s);
+
 #if !FFPNG__TEST_ZEN4_INFLATER
 				if(offsets && i >= 8 && i < 30 && s < 12) {
-					uint32_t key = s <= FFPNG__FAST_BITS ? next_rev[s] : ffpng__bit_reverse16(next_code[s], s);
 					offsets->entry[s][offsets->count[s]++] = ((uint32_t)ffpng__dist_base[i] << 16) | (key << 5) | ffpng__dist_extra[i];
 
 				}
 #endif
 				if(s > FFPNG__FAST_BITS) {
-					uint32_t c = next_code[s] - h->firstcode[s] + h->firstsymbol[s];
+					uint32_t c = cw - h->firstcode[s] + h->firstsymbol[s];
 					h->size[c] = (uint8_t)s;
 					h->value[c] = (uint16_t)i;
-					next_code[s]++;
-				}
-				if(s <= FFPNG__FAST_BITS) {
-					uint32_t j = next_rev[s];
+
+				} else {
+					uint32_t j = key;
 					uint16_t fast_entry;
 					if(mode == 3) {
 						fast_entry = (uint16_t)(s | ((uint32_t)ffpng__dist_extra[i] << 4) | (i << 8));
@@ -492,12 +502,6 @@ static inline int32_t ffpng__huff_build_tables(struct ffpng__huff *h, uint8_t *l
 							j += 1u << s;
 						}
 					}
-					uint32_t bit = 1u << (s - 1);
-					while(next_rev[s] & bit) {
-						next_rev[s] ^= bit;
-						bit >>= 1;
-					}
-					next_rev[s] ^= bit;
 				}
 			}
 		}
@@ -505,34 +509,49 @@ static inline int32_t ffpng__huff_build_tables(struct ffpng__huff *h, uint8_t *l
 
 	// Table doubling is about 7x cheaper than strided scatter plus a full fusion scan while producing the same extensions.
 	if(mode == 1) {
-		uint16_t symbols[288];
-		uint16_t *sorted = pairs ? h->value : symbols;
+		uint16_t *sorted = h->value;
 		uint16_t codes[288];
 		uint32_t offset[16];
-		uint32_t o = 0;
-		for(uint32_t len = 1; len < 16; ++len) {
-			offset[len] = o;
-			o += sizes[len];
-		}
 		uint32_t fill[16];
+		uint32_t lit_sizes[16];
+		offset[0] = k; // NOTE(peter): Bucket zero starts after all active symbols so the final scatter can include absent length codes.
+
+		for(uint32_t len = 1; len < 16; ++len) {
+			offset[len] = h->firstsymbol[len];
+
+		}
+
 		memcpy(fill, offset, sizeof(fill));
-		// Symbol-order sorting places each length group's literals first, letting fusion skip symbol tests.
-		uint32_t lit_sizes[16] = { 0 };
-		for(uint32_t i = 0; i < num; ++i) {
-			uint32_t s = lengths[i];
-			if(s) {
-				if(!pairs && s > FFPNG__FAST12_BITS) {
-					uint32_t c = next_code[s] - h->firstcode[s] + h->firstsymbol[s];
-					h->size[c] = (uint8_t)s;
-					h->value[c] = (uint16_t)i;
-				}
-				next_code[s]++;
-				sorted[fill[s]++] = (uint16_t)i;
-				if(i < 256) {
-					++lit_sizes[s];
-				}
+
+		for(uint32_t i = 0; i < 256; i += 32) {
+			__m256i group = _mm256_loadu_si256((__m256i *)(lengths + i));
+			uint32_t mask = _mm256_movemask_epi8(_mm256_cmpgt_epi8(group, _mm256_setzero_si256()));
+
+			while(mask) {
+				uint32_t sym = i + _tzcnt_u32(mask);
+				sorted[fill[lengths[sym]]++] = sym;
+				mask &= mask - 1;
+
 			}
 		}
+
+		for(uint32_t len = 0; len < 16; ++len) {
+			lit_sizes[len] = fill[len] - offset[len];
+
+		}
+
+		for(uint32_t i = 256; i < num; ++i) {
+			sorted[fill[lengths[i]]++] = i;
+
+		}
+
+		if(!pairs) {
+			for(uint32_t len = FFPNG__FAST12_BITS + 1; len < 16; ++len) {
+				memset(h->size + offset[len], len, sizes[len]);
+
+			}
+		}
+
 		uint32_t pair_start[FFPNG__FAST12_BITS + 1];
 		uint32_t pair_count = 0;
 		uint32_t min_len = 1;
@@ -584,6 +603,7 @@ static inline int32_t ffpng__huff_build_tables(struct ffpng__huff *h, uint8_t *l
 #else
 					uint32_t base = ffpng__length_base[li] - 3; // NOTE(peter): Biasing 3..258 frees the high byte for a preceding literal.
 					centry = (len + ffpng__length_extra[li]) | 0x80u | (FFPNG__FAST_BITS << 8) | (len << 12) | (base << 16); // NOTE(peter): Bit 7 forces speculative BEXTR on a match to return zero regardless of the packed code length.
+					control = 32 | (centry & 31); // NOTE(peter): Split matches can start the distance lookup before the length payload arrives.
 					h->fast[256 + base] = offsets ? (len << 9) | i : i;
 #endif
 
@@ -822,7 +842,7 @@ static int32_t ffpng__small_huff_build(struct ffpng__small_huff *h, uint8_t *len
 static int32_t ffpng__small_cl_huff_build(struct ffpng__small_cl_huff *h, uint8_t *lengths) {
 	uint32_t sizes[8] = { 0 };
 	uint32_t next_code[8];
-	uint32_t next_rev[8];
+
 	for(uint32_t i = 0; i < 19; ++i) {
 		++sizes[lengths[i]];
 	}
@@ -838,25 +858,21 @@ static int32_t ffpng__small_cl_huff_build(struct ffpng__small_cl_huff *h, uint8_
 			return -1;
 		}
 		code <<= 1;
-		next_rev[i] = ffpng__bit_reverse16(next_code[i], i);
+
 	}
 
 	memset(h->fast, 0, sizeof(h->fast));
 	for(uint32_t i = 0; i < 19; ++i) {
 		uint32_t s = lengths[i];
 		if(s) {
-			uint32_t j = next_rev[s];
+			uint32_t j = ffpng__reverse[next_code[s]++] >> (8 - s);
 			uint8_t entry = (uint8_t)((i << 3) | s);
+
 			while(j < 128) {
 				h->fast[j] = entry;
 				j += 1u << s;
+
 			}
-			uint32_t bit = 1u << (s - 1);
-			while(next_rev[s] & bit) {
-				next_rev[s] ^= bit;
-				bit >>= 1;
-			}
-			next_rev[s] ^= bit;
 		}
 	}
 	return 0;
@@ -2404,11 +2420,13 @@ static inline int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, 
 			}
 
 			if((size_t)(b->end - b->in) >= 8 && limit - pos >= 9) {
-				uint64_t bits = b->bitbuf;
-				uint32_t count = b->bitcnt;
-				uint8_t *in = b->in;
+				// NOTE(peter): Two low padding bits turn the next key into a byte offset. Refill from the first whole unread byte.
+				uint64_t bits = b->bitbuf << 2;
+				uint32_t count = (b->bitcnt & 7) + 2;
+				uint8_t *in = b->in - (b->bitcnt >> 3);
+
 				ffpng__refill_values(&in, b->end, &bits, &count);
-				uint32_t entry = lit->comb[bits & ((1u << FFPNG__FAST12_BITS) - 1)];
+				uint32_t entry = *(uint32_t *)((uint8_t *)lit->comb + (bits & 0x3ffc));
 
 				// NOTE(peter): Zero consumes no bits or bytes, so lookahead stops at EOB or a long code.
 				for(;;) {
@@ -2419,7 +2437,7 @@ static inline int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, 
 						memcpy(out + pos, &payload, 4);
 						pos += (entry >> 6) & 3;
 						count -= entry;
-						entry = lit->comb[bits & ((1u << FFPNG__FAST12_BITS) - 1)];
+						entry = *(uint32_t *)((uint8_t *)lit->comb + (bits & 0x3ffc));
 
 					}
 
@@ -2440,8 +2458,8 @@ static inline int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, 
 				}
 
 				b->in = in;
-				b->bitbuf = bits;
-				b->bitcnt = count;
+				b->bitbuf = bits >> 2;
+				b->bitcnt = count - 2;
 
 			}
 
@@ -2707,6 +2725,11 @@ static inline int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, 
 
 						}
 
+						if(control == 32) {
+							break;
+
+						}
+
 						e1 = whole->steps[idx].value;
 
 					} else if(__builtin_expect((e1 & FFPNG__COMB_LIT) != 0, 1)) {
@@ -2751,26 +2774,29 @@ static inline int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, 
 						}
 					}
 
-					if(e1 == 0) {
+					if(!whole && e1 == 0) {
 						break;
+
 					}
+
 					uint64_t saved = bitbuf;
-					uint32_t count = e1 & 31;
+					uint32_t count = (whole ? control : e1) & 31;
 					bitbuf >>= count;
 					bitcnt -= count;
 
-					if(e1 & FFPNG__COMB_EOB) {
+					if(!whole && (e1 & FFPNG__COMB_EOB)) {
 						bitcnt = (uint8_t)bitcnt;
 						b->in = in;
 						b->bitbuf = bitbuf;
 						b->bitcnt = bitcnt;
 						*outpos = pos;
 						return 0;
+
 					}
 
 					uint32_t code_bits = (e1 >> 12) & 15;
 					size_t length = 3 + ((e1 >> 16) & 255) + (_bzhi_u32(saved, count) >> code_bits);
-					uint32_t de = dist->dist_comb[__bextr_u64(saved, e1 & ((FFPNG__FAST_BITS << 8) | 31))];
+					uint32_t de = dist->dist_comb[whole ? bitbuf & ((1u << FFPNG__FAST_BITS) - 1) : __bextr_u64(saved, e1 & ((FFPNG__FAST_BITS << 8) | 31))];
 
 					if(!whole) {
 						out[pos] = (uint8_t)(e1 >> 24);
@@ -3078,7 +3104,7 @@ static int32_t ffpng__inflate_large_stream(uint8_t *in, size_t inlen, uint8_t *o
 	struct ffpng__bitreader b = { in + 2, in + inlen, 0, 0 };
 	struct ffpng__huff lit, dist;
 	union ffpng__tables tables;
-	uint32_t threshold = outsize / 3 < inlen / 2 ? 0 : (outsize < 131072 ? 768 : 256) * 4096;
+	uint32_t threshold = outsize / 5 < inlen / 4 ? 0 : (outsize < 131072 ? 768 : 256) * 4096;
 	uint32_t fixed = 0;
 	uint32_t small_blocks = 0;
 	uint32_t short_input = 0;
@@ -3087,8 +3113,10 @@ static int32_t ffpng__inflate_large_stream(uint8_t *in, size_t inlen, uint8_t *o
 	dist.comb = tables.comb[1];
 
 	for(;;) {
-		uint32_t bfinal = ffpng__getbits(&b, 1);
-		uint32_t btype = ffpng__getbits(&b, 2);
+		uint32_t header = ffpng__getbits(&b, 3);
+		uint32_t bfinal = header & 1;
+		uint32_t btype = header >> 1;
+
 		if(btype == 0) {
 			b.bitbuf >>= b.bitcnt & 7;
 			b.bitcnt -= b.bitcnt & 7;
