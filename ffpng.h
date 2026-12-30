@@ -17,6 +17,25 @@ struct ffpng_image {
 	uint8_t channels;
 };
 
+struct ffpng_info {
+	size_t pixel_size;
+	size_t buffer_size;
+	uint32_t width;
+	uint32_t height;
+	uint8_t channels;
+};
+
+// Reports the packed pixel bytes and required writable capacity for this PNG.
+// Reads chunk metadata without allocating, inflating or checking IDAT CRCs.
+// Returns zero on success. A successful query does not guarantee a valid stream.
+int ffpng_get_size(uint8_t *data, size_t len, struct ffpng_info *info);
+
+// Decodes into caller-owned storage disjoint from the input. Supply at least
+// buffer_size bytes. The first pixel_size bytes hold the packed image on success.
+// Returns zero on success. Insufficient capacity leaves the buffer untouched.
+// Other decode failures can leave partial data. Never pass this buffer to ffpng_free.
+int ffpng_decode_into(uint8_t *data, size_t len, uint8_t *pixels, size_t capacity);
+
 // Decodes a complete PNG from memory. Concurrent calls are safe. Returns 0 on
 // success; on success the caller owns `out->pixels` and frees it with ffpng_free.
 int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out);
@@ -60,7 +79,6 @@ struct ffpng__bitreader {
 #define FFPNG__SMALL_FAST_BITS 8
 // NOTE(peter): A second literal of 128 stays unfused so the low 16 bits can hold the BEXTR control.
 #define FFPNG__SINGLE 128u
-#define FFPNG__COMB_EOB 0x80000000u
 #if 0
 // NOTE(peter): Enable only to compare the previous inflater on Zen 4 before ejecting it.
 #define FFPNG__TEST_ZEN4_INFLATER 1
@@ -69,9 +87,12 @@ struct ffpng__bitreader {
 #define FFPNG__TEST_ZEN4_INFLATER 0
 #endif
 #if FFPNG__TEST_ZEN4_INFLATER
+#define FFPNG__COMB_EOB 0x80000000u
 #define FFPNG__COMB_LIT 0x0800u
 #else
-#define FFPNG__COMB_LIT 0x0400u // NOTE(peter): Bit 2 distinguishes a 12-bit literal lookup from a 9-bit distance lookup.
+#define FFPNG__COMB_EOB 0x0040u
+#define FFPNG__COMB_PREFIX 0x0200u
+#define FFPNG__COMB_LIT 0x0400u
 #endif
 
 struct ffpng__huff {
@@ -492,11 +513,9 @@ static inline int32_t ffpng__huff_build_tables(struct ffpng__huff *h, uint8_t *l
 		h->comb[0] = 0;
 		h->comb[1] = 0; // NOTE(peter): Each doubling initializes the next half from these seeds.
 
-		if(pairs) {
-			while(min_len <= FFPNG__FAST12_BITS && !lit_sizes[min_len]) {
-				++min_len;
+		while(min_len <= FFPNG__FAST12_BITS && !lit_sizes[min_len]) {
+			++min_len;
 
-			}
 		}
 
 		uint32_t si = 0;
@@ -525,8 +544,9 @@ static inline int32_t ffpng__huff_build_tables(struct ffpng__huff *h, uint8_t *l
 #if FFPNG__TEST_ZEN4_INFLATER
 					centry = ((uint32_t)ffpng__length_extra[li] << 8) | ((uint32_t)ffpng__length_base[li] << 16) | (li << 25) | len;
 #else
-					centry = (len + ffpng__length_extra[li]) | (FFPNG__FAST_BITS << 8) | ((uint32_t)ffpng__length_base[li] << 16) | (len << 25);
-					h->fast[256 + (ffpng__length_base[li] & 255)] = i; // NOTE(peter): Length bases have distinct low bytes, including 258 which maps to 2.
+					uint32_t base = ffpng__length_base[li] - 3; // NOTE(peter): Biasing 3..258 frees the high byte for a preceding literal.
+					centry = (len + ffpng__length_extra[li]) | 0x80u | (FFPNG__FAST_BITS << 8) | (len << 12) | (base << 16); // NOTE(peter): Bit 7 forces speculative BEXTR on a match to return zero regardless of the packed code length.
+					h->fast[256 + base] = i;
 #endif
 
 				} else {
@@ -537,8 +557,14 @@ static inline int32_t ffpng__huff_build_tables(struct ffpng__huff *h, uint8_t *l
 				++cw;
 			}
 			// Enumerating actual literal pairs avoids scanning every comb slot.
-			for(uint32_t len1 = 1; len1 < len; ++len1) {
+			for(uint32_t len1 = min_len; len1 < len; ++len1) {
 				uint32_t len2 = len - len1;
+
+				if(!lit_sizes[len1] || !sizes[len2]) {
+					continue;
+
+				}
+
 				uint32_t end1 = offset[len1] + lit_sizes[len1];
 				uint32_t end2 = offset[len2] + lit_sizes[len2];
 				for(uint32_t a = offset[len1]; a < end1; ++a) {
@@ -561,6 +587,27 @@ static inline int32_t ffpng__huff_build_tables(struct ffpng__huff *h, uint8_t *l
 						}
 					}
 				}
+
+#if !FFPNG__TEST_ZEN4_INFLATER
+				if(!pairs) {
+					uint32_t limit = offset[len2] + sizes[len2];
+
+					for(uint32_t b = end2; b < limit; ++b) {
+						uint32_t sym2 = sorted[b];
+
+						if(sym2 >= 257 && sym2 <= 285) {
+							uint32_t key = (uint32_t)codes[sym2] << len1;
+							uint32_t match = (h->comb[codes[sym2]] + len1 * (1 + (1u << 12))) | FFPNG__COMB_PREFIX;
+
+							for(uint32_t a = offset[len1]; a < end1; ++a) {
+								uint32_t sym1 = sorted[a];
+								h->comb[key | codes[sym1]] = match | (sym1 << 24);
+
+							}
+						}
+					}
+				}
+#endif
 			}
 
 			if(pairs) {
@@ -842,8 +889,8 @@ static inline int32_t ffpng__huff_decode_full(struct ffpng__bitreader *b, struct
 		return (int32_t)((e >> 16) & 0xff);
 	}
 	if(e & FFPNG__COMB_EOB) {
-		b->bitbuf >>= (uint8_t)e;
-		b->bitcnt -= (uint8_t)e;
+		b->bitbuf >>= e & 31;
+		b->bitcnt -= e & 31;
 		return 256;
 	}
 	if(e) {
@@ -853,7 +900,16 @@ static inline int32_t ffpng__huff_decode_full(struct ffpng__bitreader *b, struct
 		return (int32_t)(257 + ((e >> 25) & 0x1f));
 
 #else
-		uint32_t s = e >> 25;
+		if(e & FFPNG__COMB_PREFIX) {
+			uint32_t sym = e >> 24;
+			uint32_t bits = h->fast[sym];
+			b->bitbuf >>= bits;
+			b->bitcnt -= bits;
+			return (int32_t)sym;
+
+		}
+
+		uint32_t s = (e >> 12) & 15;
 		b->bitbuf >>= s;
 		b->bitcnt -= s;
 		return h->fast[256 + ((e >> 16) & 255)];
@@ -1933,8 +1989,17 @@ static int32_t ffpng__sink_consume(struct ffpng__sink *s, size_t pos, size_t win
 		if(ffpng__unfilter_row(cur, s->prev, s->raw[(size_t)s->crow * s->stride], s->row_bytes, s->bpp) != 0) {
 			return -1;
 		}
-		ffpng__expand_row(cur, s->pixels + (size_t)s->crow * s->width * s->out_ch, s->width, s->bd, s->ct, s->plte, s->trns, s->eff_trns, s->out_ch, s->pal32);
-		s->prev = cur;
+
+		if(s->raw == s->pixels) {
+			// NOTE(peter): Compaction can overwrite the row at its original address.
+			s->prev = memmove(s->pixels + (size_t)s->crow * s->row_bytes, cur, s->row_bytes);
+
+		} else {
+			ffpng__expand_row(cur, s->pixels + (size_t)s->crow * s->width * s->out_ch, s->width, s->bd, s->ct, s->plte, s->trns, s->eff_trns, s->out_ch, s->pal32);
+			s->prev = cur;
+
+		}
+
 		++s->crow;
 	}
 	return 0;
@@ -2519,9 +2584,10 @@ static int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, struct 
 						break;
 					}
 					uint64_t saved = bitbuf;
-					uint32_t count = (uint8_t)e1;
+					uint32_t count = e1 & 31;
 					bitbuf >>= count;
-					bitcnt -= e1;
+					bitcnt -= count;
+
 					if(e1 & FFPNG__COMB_EOB) {
 						bitcnt = (uint8_t)bitcnt;
 						b->in = in;
@@ -2530,10 +2596,14 @@ static int32_t ffpng__inflate_block(struct ffpng__bitreader *restrict b, struct 
 						*outpos = pos;
 						return 0;
 					}
-					uint32_t code_bits = e1 >> 25;
-					size_t length = ((e1 >> 16) & 0x1ff) + (_bzhi_u64(saved, count) >> code_bits);
-					uint32_t de = dist->dist_comb[__bextr_u64(saved, e1)];
+
+					uint32_t code_bits = (e1 >> 12) & 15;
+					size_t length = 3 + ((e1 >> 16) & 255) + (_bzhi_u32(saved, count) >> code_bits);
+					uint32_t de = dist->dist_comb[__bextr_u64(saved, e1 & ((FFPNG__FAST_BITS << 8) | 31))];
+					out[pos] = (uint8_t)(e1 >> 24);
+					pos += (e1 >> 9) & 1;
 					size_t distance;
+
 					if(de) {
 						uint64_t saved = bitbuf;
 						uint32_t count = (uint8_t)de;
@@ -2858,6 +2928,7 @@ static int32_t ffpng__inflate_large_stream(uint8_t *in, size_t inlen, uint8_t *o
 #else
 #define FFPNG_INFLATE_LINKAGE static
 #endif
+// out must have FFPNG__COPY_PAD writable bytes beyond outsize for full-width match stores.
 FFPNG_INFLATE_LINKAGE int32_t ffpng__inflate_stream(uint8_t *in, size_t inlen, uint8_t *out, size_t outsize, uint32_t big, struct ffpng__sink *sink) {
 	if(!big) {
 		if(inlen < 2 || (in[0] & 0x0f) != 8 || ((in[0] << 8 | in[1]) % 31) != 0 || (in[1] & 0x20)) {
@@ -2925,8 +2996,16 @@ static uint32_t ffpng__raw_channels(int32_t ct) {
 	return 0;
 }
 
-// [=]===^=[ ffpng_decode ]======================================================[=]
-int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
+// [=]===^=[ ffpng__chunk_length ]===================================================[=]
+static inline uint32_t ffpng__chunk_length(uint8_t *chunk) {
+	uint32_t length;
+	memcpy(&length, chunk, sizeof(length));
+	return __builtin_bswap32(length);
+
+}
+
+// [=]===^=[ ffpng__decode ]=====================================================[=]
+static int32_t ffpng__decode(uint8_t *data, size_t len, struct ffpng_image *out, struct ffpng_info *info, uint8_t *pixels, size_t capacity) {
 	static uint8_t sig[8] = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a };
 	if(len < 8 || memcmp(data, sig, 8) != 0) {
 		return 1;
@@ -2941,15 +3020,13 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 	uint32_t plte_len = 0;
 	uint32_t trns_len = 0;
 	uint32_t have_ihdr = 0;
-	uint32_t have_idat = 0;
-
-	uint8_t *idat = 0;
-	size_t idat_len = 0, idat_cap = 0;
+	uint8_t *first_idat = 0;
+	size_t idat_len = 0;
 
 	size_t pos = 8;
 	uint32_t saw_iend = 0;
 	while(pos <= len && len - pos >= 8) {
-		uint32_t clen = (uint32_t)data[pos] << 24 | (uint32_t)data[pos + 1] << 16 | (uint32_t)data[pos + 2] << 8 | data[pos + 3];
+		uint32_t clen = ffpng__chunk_length(data + pos);
 		uint8_t *type = data + pos + 4;
 		if((clen & 0x80000000u) || len - pos < 12 || (size_t)clen > len - pos - 12) {
 			break;
@@ -2957,17 +3034,15 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 		size_t chunk_size = (size_t)clen + 12;
 		uint8_t *cdata = data + pos + 8;
 		// Ancillary CRC failures are tolerated to match image-png's skip_ancillary_crc_failures behavior.
-		if(!(type[0] & 0x20)) {
+		if(!(type[0] & 0x20) && (!info || memcmp(type, "IDAT", 4) != 0)) {
 			uint32_t stored = (uint32_t)data[pos + 8 + clen] << 24 | (uint32_t)data[pos + 9 + clen] << 16 | (uint32_t)data[pos + 10 + clen] << 8 | data[pos + 11 + clen];
 			if(ffpng__crc32_calc(type, clen + 4) != stored) {
-				FFPNG_FREE(idat);
 				return 1;
 			}
 		}
 
 		if(memcmp(type, "IHDR", 4) == 0) {
 			if(clen != 13 || have_ihdr || pos != 8) {
-				FFPNG_FREE(idat);
 				return 1;
 			}
 			width = (uint32_t)cdata[0] << 24 | (uint32_t)cdata[1] << 16 | (uint32_t)cdata[2] << 8 | cdata[3];
@@ -2977,81 +3052,62 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 			interlace = cdata[12];
 			uint32_t valid_format = (ct == 0 && (bd == 1 || bd == 2 || bd == 4 || bd == 8 || bd == 16)) || (ct == 2 && (bd == 8 || bd == 16)) || (ct == 3 && (bd == 1 || bd == 2 || bd == 4 || bd == 8)) || (ct == 4 && (bd == 8 || bd == 16)) || (ct == 6 && (bd == 8 || bd == 16));
 			if(width > 0x7fffffffu || height > 0x7fffffffu || !valid_format || cdata[10] != 0 || cdata[11] != 0) {
-				FFPNG_FREE(idat);
 				return 1;
 			}
 			have_ihdr = 1;
 
 		} else if(memcmp(type, "PLTE", 4) == 0) {
-			if(!have_ihdr || have_idat || plte_len || clen == 0 || clen > sizeof(plte) || clen % 3 != 0 || ct == 0 || ct == 4 || (ct == 3 && clen / 3 > (1u << bd))) {
-				FFPNG_FREE(idat);
+			if(!have_ihdr || first_idat || plte_len || clen == 0 || clen > sizeof(plte) || clen % 3 != 0 || ct == 0 || ct == 4 || (ct == 3 && clen / 3 > (1u << bd))) {
 				return 1;
+
 			}
 			memcpy(plte, cdata, clen);
 			plte_len = clen;
 
 		} else if(memcmp(type, "tRNS", 4) == 0) {
 			uint32_t valid_trns = (ct == 0 && clen == 2) || (ct == 2 && clen == 6) || (ct == 3 && plte_len && clen > 0 && clen <= plte_len / 3);
-			if(!have_ihdr || have_idat || trns_len || !valid_trns) {
-				FFPNG_FREE(idat);
+			if(!have_ihdr || first_idat || trns_len || !valid_trns) {
 				return 1;
+
 			}
 			trns_len = clen;
 			memcpy(trns, cdata, trns_len);
 
 		} else if(memcmp(type, "IDAT", 4) == 0) {
 			if(!have_ihdr || (ct == 3 && !plte_len)) {
-				FFPNG_FREE(idat);
 				return 1;
 			}
-			have_idat = 1;
-			size_t needed;
-			if(__builtin_add_overflow(idat_len, (size_t)clen, &needed)) {
-				FFPNG_FREE(idat);
-				return 1;
-			}
-			if(needed > idat_cap) {
-				if(__builtin_mul_overflow(needed, (size_t)2, &idat_cap)) {
-					idat_cap = needed;
-				}
-				uint8_t *grown = FFPNG_REALLOC(idat, idat_cap);
-				if(!grown) {
-					FFPNG_FREE(idat);
-					return 1;
-				}
-				idat = grown;
-			}
 
-			if(clen > 0) {
-				memcpy(idat + idat_len, cdata, clen);
+			if(!idat_len) {
+				first_idat = data + pos;
 
 			}
 
-			idat_len = needed;
+			idat_len += clen; // NOTE(peter): Disjoint, bounds-checked payloads sum to at most len.
 
 		} else if(memcmp(type, "IEND", 4) == 0) {
-			if(clen != 0 || !have_idat) {
-				FFPNG_FREE(idat);
+			if(clen != 0 || !first_idat) {
 				return 1;
+
 			}
+
 			saw_iend = 1;
 			break;
 		}
 		pos += chunk_size;
 	}
 
-	if(!have_ihdr || !have_idat || !saw_iend || (ct == 3 && !plte_len) || width == 0 || height == 0) {
-		FFPNG_FREE(idat);
+	if(!saw_iend || width == 0 || height == 0) {
 		return 1;
+
 	}
+
 	if(interlace != 0 && interlace != 1) {
-		FFPNG_FREE(idat);
 		return 1;
 	}
 	uint32_t rch = ffpng__raw_channels(ct);
 	uint32_t out_ch = ffpng__output_channels(ct, (ct == 0 || ct == 2 || ct == 3) ? trns_len : 0);
 	if(rch == 0 || out_ch == 0) {
-		FFPNG_FREE(idat);
 		return 1;
 	}
 	uint32_t eff_trns = (ct == 0 || ct == 2 || ct == 3) ? trns_len : 0;
@@ -3064,7 +3120,6 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 	size_t pixel_count;
 	size_t pixel_size;
 	if(__builtin_mul_overflow((size_t)width, (size_t)height, &pixel_count) || __builtin_mul_overflow(pixel_count, (size_t)out_ch, &pixel_size)) {
-		FFPNG_FREE(idat);
 		return 1;
 	}
 
@@ -3079,12 +3134,10 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 	if(interlace == 0) {
 		size_t row_bits;
 		if(__builtin_mul_overflow((size_t)width, bits_per_pixel, &row_bits) || __builtin_add_overflow(row_bits, (size_t)7, &row_bits)) {
-			FFPNG_FREE(idat);
 			return 1;
 		}
 		row_bytes = row_bits / 8;
 		if(__builtin_add_overflow(row_bytes, (size_t)1, &stride) || __builtin_mul_overflow(stride, (size_t)height, &raw_size)) {
-			FFPNG_FREE(idat);
 			return 1;
 		}
 
@@ -3095,7 +3148,6 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 			ph[p] = height > ffpng__a7_yorig[p] ? (height - ffpng__a7_yorig[p] + ffpng__a7_ystep[p] - 1) / ffpng__a7_ystep[p] : 0;
 			size_t pass_bits;
 			if(__builtin_mul_overflow((size_t)pw[p], bits_per_pixel, &pass_bits) || __builtin_add_overflow(pass_bits, (size_t)7, &pass_bits)) {
-				FFPNG_FREE(idat);
 				return 1;
 			}
 			prb[p] = pass_bits / 8;
@@ -3104,7 +3156,6 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 				size_t pass_stride;
 				size_t pass_size;
 				if(__builtin_add_overflow(prb[p], (size_t)1, &pass_stride) || __builtin_mul_overflow(pass_stride, (size_t)ph[p], &pass_size) || __builtin_add_overflow(raw_size, pass_size, &raw_size)) {
-					FFPNG_FREE(idat);
 					return 1;
 				}
 			}
@@ -3113,13 +3164,33 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 			}
 		}
 		if(__builtin_mul_overflow((size_t)maxw, (size_t)out_ch, &temp_size)) {
-			FFPNG_FREE(idat);
 			return 1;
 		}
 	}
 	if(raw_size > SIZE_MAX - FFPNG__COPY_PAD || raw_size > SIZE_MAX - FFPNG__STREAM_CHUNK) {
-		FFPNG_FREE(idat);
 		return 1;
+	}
+
+	uint32_t split = idat_len != ffpng__chunk_length(first_idat);
+	uint32_t compact = !interlace && bd == 8 && rch == out_ch && raw_size >= FFPNG__RAW_REUSE_MIN && (!split || idat_len <= raw_size);
+	size_t buffer_size = compact ? raw_size + FFPNG__COPY_PAD : pixel_size;
+
+	if(info) {
+		*info = (struct ffpng_info){ .pixel_size = pixel_size, .buffer_size = buffer_size, .width = width, .height = height, .channels = out_ch };
+		return 0;
+
+	}
+
+	if(out) {
+		pixels = FFPNG_MALLOC(buffer_size);
+
+		if(!pixels) {
+			return 1;
+
+		}
+	} else if(capacity < buffer_size) {
+		return 1;
+
 	}
 
 	uint32_t pal32[256];
@@ -3132,44 +3203,122 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 		pal32_ptr = pal32;
 	}
 
-	uint8_t *pixels = FFPNG_MALLOC(pixel_size);
-	if(!pixels) {
-		FFPNG_FREE(idat);
-		return 1;
+	uint32_t streaming = !interlace && raw_size > FFPNG__STREAM_MIN;
+	uint8_t *idat = first_idat + 8;
+	uint8_t *owned_idat = 0;
+
+	if(split) {
+		if(compact) {
+			idat = ffpng__raw_grow(idat_len);
+
+			if(!idat) {
+				if(out) {
+					FFPNG_FREE(pixels);
+
+				}
+
+				return 1;
+
+			}
+
+		} else if(streaming || idat_len > pixel_size) {
+			owned_idat = FFPNG_MALLOC(idat_len);
+
+			if(!owned_idat) {
+				if(out) {
+					FFPNG_FREE(pixels);
+
+				}
+
+				return 1;
+
+			}
+
+			idat = owned_idat;
+
+		} else {
+			idat = pixels + (pixel_size - idat_len);
+
+		}
+
+		uint8_t *chunk = first_idat;
+		size_t copied = 0;
+
+		while(copied < idat_len) {
+			uint32_t clen = ffpng__chunk_length(chunk);
+
+			if(memcmp(chunk + 4, "IDAT", 4) == 0) {
+				memcpy(idat + copied, chunk + 8, clen);
+				copied += clen;
+
+			}
+
+			chunk += clen + 12;
+
+		}
 	}
 
-	if(interlace == 0) {
-		uint32_t raw_owned = raw_size < FFPNG__RAW_REUSE_MIN;
-		uint8_t *raw = raw_owned ? FFPNG_MALLOC(raw_size + FFPNG__COPY_PAD) : ffpng__raw_grow(raw_size);
-		struct ffpng__sink sink = { raw, pixels, 0, plte, trns, pal32_ptr, stride, row_bytes, 0, height, width, bpp, bd, out_ch, eff_trns, ct };
-		struct ffpng__sink *sp = raw_size > FFPNG__STREAM_MIN ? &sink : 0;
-		uint32_t big = raw_size >= FFPNG__BIG_MIN ? (raw_size / 5 < idat_len / 2 ? 2 : 1) : 0;
-		if(!raw || FFPNG_INFLATE_STREAM(idat, idat_len, raw, raw_size, big, sp) != 0 || ffpng__sink_consume(&sink, raw_size, 0) != 0) {
-			if(raw_owned) {
-				FFPNG_FREE(raw);
+	uint32_t raw_owned = raw_size < FFPNG__RAW_REUSE_MIN;
+	uint8_t *raw = pixels;
+
+	if(!compact) {
+		raw = raw_owned ? FFPNG_MALLOC(raw_size + FFPNG__COPY_PAD) : ffpng__raw_grow(raw_size);
+
+		if(!raw) {
+			FFPNG_FREE(owned_idat);
+
+			if(out) {
+				FFPNG_FREE(pixels);
+
 			}
-			FFPNG_FREE(idat);
-			FFPNG_FREE(pixels);
+
 			return 1;
+
 		}
+	}
+
+	struct ffpng__sink sink = { raw, pixels, 0, plte, trns, pal32_ptr, stride, row_bytes, 0, height, width, bpp, bd, out_ch, eff_trns, ct };
+	uint32_t big = raw_size >= FFPNG__BIG_MIN ? (raw_size / 5 < idat_len / 2 ? 2 : 1) : 0;
+	int32_t inflated = FFPNG_INFLATE_STREAM(idat, idat_len, raw, raw_size, big, streaming ? &sink : 0);
+
+	if(owned_idat) {
+		FFPNG_FREE(owned_idat);
+
+	}
+
+	if(inflated != 0 || (!interlace && ffpng__sink_consume(&sink, raw_size, 0) != 0)) {
 		if(raw_owned) {
 			FFPNG_FREE(raw);
+
 		}
 
-	} else {
-		uint32_t raw_owned = raw_size < FFPNG__RAW_REUSE_MIN;
-		uint8_t *raw = raw_owned ? FFPNG_MALLOC(raw_size + FFPNG__COPY_PAD) : ffpng__raw_grow(raw_size);
+		if(out) {
+			FFPNG_FREE(pixels);
+
+		}
+
+		return 1;
+
+	}
+
+	if(interlace) {
 		uint8_t *temp = FFPNG_MALLOC(temp_size);
-		uint32_t big = raw_size >= FFPNG__BIG_MIN ? (raw_size / 5 < idat_len / 2 ? 2 : 1) : 0;
-		if(!raw || !temp || FFPNG_INFLATE_STREAM(idat, idat_len, raw, raw_size, big, 0) != 0) {
+
+		if(!temp) {
 			if(raw_owned) {
 				FFPNG_FREE(raw);
+
 			}
-			FFPNG_FREE(temp);
-			FFPNG_FREE(idat);
-			FFPNG_FREE(pixels);
+
+			if(out) {
+				FFPNG_FREE(pixels);
+
+			}
+
 			return 1;
+
 		}
+
 		uint32_t ok = 1;
 		for(uint32_t p = 0; p < 7; ++p) {
 			if(!pw[p] || !ph[p]) {
@@ -3209,22 +3358,66 @@ int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
 			}
 		}
 		FFPNG_FREE(temp);
-		if(raw_owned) {
-			FFPNG_FREE(raw);
-		}
+
 		if(!ok) {
-			FFPNG_FREE(idat);
-			FFPNG_FREE(pixels);
+			if(raw_owned) {
+				FFPNG_FREE(raw);
+
+			}
+
+			if(out) {
+				FFPNG_FREE(pixels);
+
+			}
+
 			return 1;
+
 		}
 	}
-	FFPNG_FREE(idat);
 
-	out->pixels = pixels;
-	out->width = width;
-	out->height = height;
-	out->channels = (uint8_t)out_ch;
+	if(raw_owned) {
+		FFPNG_FREE(raw);
+
+	}
+
+	if(out) {
+		out->pixels = pixels;
+		out->width = width;
+		out->height = height;
+		out->channels = out_ch;
+
+	}
+
 	return 0;
+
+}
+
+// [=]===^=[ ffpng_decode ]======================================================[=]
+int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out) {
+	return ffpng__decode(data, len, out, 0, 0, 0);
+
+}
+
+// [=]===^=[ ffpng_get_size ]====================================================[=]
+int ffpng_get_size(uint8_t *data, size_t len, struct ffpng_info *info) {
+	if(!data || !info) {
+		return 1;
+
+	}
+
+	return ffpng__decode(data, len, 0, info, 0, 0);
+
+}
+
+// [=]===^=[ ffpng_decode_into ]=================================================[=]
+int ffpng_decode_into(uint8_t *data, size_t len, uint8_t *pixels, size_t capacity) {
+	if(!data || !pixels) {
+		return 1;
+
+	}
+
+	return ffpng__decode(data, len, 0, 0, pixels, capacity);
+
 }
 
 // [=]===^=[ ffpng_free ]========================================================[=]

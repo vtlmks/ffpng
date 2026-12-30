@@ -49,6 +49,9 @@ static void inflate_stream(void) {
 int main(void) {
 	uint8_t png[] = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0x16, 0xe3, 0x21, 0x70, 0x00, 0x00, 0x00, 0x10, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xd0, 0x08, 0xa8, 0x60, 0x36, 0x72, 0x8b, 0x02, 0x00, 0x06, 0xe0, 0x01, 0xc6, 0xbf, 0x4f, 0xb8, 0x3d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
 	uint8_t expected[] = { 40, 80, 120, 70, 110, 150 };
+	uint8_t pixels[sizeof(expected) + 1] = { 0 };
+	uint8_t empty[sizeof(pixels)] = { 0 };
+	struct ffpng_info info;
 	struct ffpng_image image;
 
 	refill();
@@ -59,6 +62,35 @@ int main(void) {
 		return 1;
 
 	}
+
+	if(ffpng_get_size(png, sizeof(png), &info) || info.width != 1 || info.height != 2 || info.channels != 3 || info.pixel_size != sizeof(expected) || info.buffer_size != sizeof(expected)) {
+		return 1;
+
+	}
+
+	if(!ffpng_decode_into(png, sizeof(png), pixels, info.buffer_size - 1) || memcmp(pixels, empty, sizeof(pixels))) {
+		return 1;
+
+	}
+
+	if(ffpng_decode_into(png, sizeof(png), pixels, info.buffer_size) || memcmp(pixels, expected, sizeof(expected)) || pixels[sizeof(expected)]) {
+		return 1;
+
+	}
+
+	if(!ffpng_get_size(png, sizeof(png) - 1, &info)) {
+		return 1;
+
+	}
+
+	png[41] ^= 1;
+
+	if(ffpng_get_size(png, sizeof(png), &info) || !ffpng_decode_into(png, sizeof(png), pixels, sizeof(pixels))) {
+		return 1;
+
+	}
+
+	png[41] ^= 1;
 
 	if(ffpng_decode(png, sizeof(png), &image) == 0) {
 		uint32_t mismatch = image.width != 1 || image.height != 2 || image.channels != 3 || memcmp(image.pixels, expected, sizeof(expected)) != 0;

@@ -7,7 +7,7 @@ build configurations, and measurement methods are in
 ## Decode pipeline
 
 The decoder validates the PNG signature, chunk bounds, dimensions, and critical
-chunk CRCs, gathers IDAT data, inflates the scanlines, reverses their PNG filters,
+chunk CRCs, inflates the IDAT stream, reverses the scanline filters,
 and expands samples into the native channel layout. Size calculations
 are checked before allocation. Ancillary CRC failures are tolerated to match
 image-png's default behavior.
@@ -24,19 +24,27 @@ canonical fallback, and a 128-entry code-length table. Fixed blocks decode
 codes arithmetically; stored blocks copy directly. Avoiding the general tables
 reduces setup work on small images.
 
-At 4 KiB and above, the decoder builds a 12-bit combined table. Each entry
-contains a code length and resolves to one or two literals, a match-length
-base, or end-of-block. Code length occupies the low byte so a loaded entry can
-feed the next `shrx` directly. The fast loop speculates through four entries
-and can emit three entries' literals before refilling the bit reader.
+At 4 KiB and above, a 12-bit lookup indexes a 16 KiB table. Literal-only
+blocks can return up to three bytes per lookup. Mixed blocks can return
+one or two literals, a match length with an optional leading literal, or
+end-of-block. A literal and a length fit together when their Huffman codes
+total at most 12 bits. The extra length bits come from the bit reader.
 
-Each lookup uses an already-shifted window. This removes cumulative bit-count
-addition from the serial table-address recurrence. For raw-to-compressed ratios
-below approximately 2.5, the fourth lookup is delayed until the preceding
-entries are known to be literals, reducing its live range on dense input.
+Storing the length base minus three maps 3 through 258 to a byte. That
+leaves the high byte of a 32-bit entry for the preceding literal. The fast
+loop writes that byte before the copy and advances the destination only
+when the prefix flag is set. This lets a distance-one match repeat the
+literal immediately. Without a prefix, the match overwrites the store.
+The single-symbol tail consumes just the literal and leaves the length
+code in the bit reader.
 
-Table construction uses incremental doubling: place each symbol at its codeword,
-fuse eligible literal pairs, then replicate the table by copying. Canonical
+For literal entries, `BEXTR` extracts the next key while `SHRX` advances the
+window. The fast loop looks ahead through four entries. A match sets bit 7
+of the start position so a speculative `BEXTR` returns zero. The actual
+distance lookup masks out that flag and uses a nine-bit key.
+
+Table construction places symbols and eligible pairs at their codewords
+before doubling the table by copying. It skips empty length groups. Canonical
 fallback construction shares sorting work and omits codes served directly.
 Interleaved histograms reduce repeated-bin dependencies. Reversed canonical
 codes advance by carry propagation rather than reversing every symbol.
@@ -49,9 +57,10 @@ throughput of otherwise unchanged decoding code.
 
 ## Match copying
 
-Copy width depends on match distance: AVX2 for distances of at least 32 bytes,
-SSE for at least 16, eight-byte propagation for distances eight through fifteen,
-and `memset` for distance one.
+At distances of eight bytes or more, four ordered eight-byte copies cover
+the first 32 bytes. Each copy can read a word produced by the previous one.
+Longer matches continue with AVX2 at distances of at least 32 bytes and
+eight-byte copies otherwise. Distance one uses `memset`.
 
 At distances two through seven, matches of at least 32 bytes build a repeating
 AVX2 pattern once. Each store advances by the largest multiple of the distance
@@ -71,19 +80,19 @@ to all four new pixels, keeping the prefix scan off the feedback chain.
 RGBA stores 16 bytes; RGB stores exactly 12 and stops its 16-byte loads before
 the row boundary. Short rows and remaining pixels use the per-pixel tail.
 
-RGB/RGBA Average computes the floor average in byte lanes as
-`avg_epu8(left, above) - ((left ^ above) & 1)`, then adds filtered bytes with
-wrapping arithmetic. Each reconstructed pixel feeds the next prediction.
+RGB/RGBA Average keeps the complemented left pixel. Rounding the average of
+two complemented bytes upward gives the complement of the floor average.
+Subtracting the residual in byte lanes produces the next complemented pixel.
 The RGB tail extracts the preceding pixel from the existing SIMD state and
-shifts its three bytes through the scalar loop. That state is initialized to
-zero, so a one-pixel row receives the required zero left predictor without
-reading before the row or adding a per-byte boundary condition.
+shifts its three bytes through the scalar loop. The initial all-ones state
+represents a zero left predictor, so a one-pixel row needs no read before
+the row or per-byte boundary check.
 
 RGB and RGBA Paeth process four pixels per group. With `a` the reconstructed
-left pixel, `b` the pixel above, and `c` the pixel above-left, the predictor
-precomputes `d = 3*c - b`. Its remaining work uses `d - a`, `min(a,b)`,
-`max(a,b)`, comparisons, and blends. Predictions use 16-bit lanes; byte additions
-provide wrapping arithmetic without a separate mask on the feedback path.
+left pixel, `b` the pixel above, and `c` the pixel above-left, Paeth selects
+`a` outside the open interval between `b` and `3*c - 2*b`. Inside the interval
+a threshold selects `b` or `c`, with ties going to `b`. The decoder prepares
+the thresholds and adds residuals to both candidates before `a` is available.
 
 The reconstructed pixel stays in the low lanes throughout the four predictions.
 The independent above-row operands and filtered bytes are shifted into position
@@ -99,17 +108,44 @@ wins even though it executes more instructions than the initial grouped loop.
 ## CRC-32
 
 Four independent XMM accumulators fold 64-byte groups with `PCLMULQDQ`.
-The reflected reduction combines them into a 32-bit CRC; a table handles the
-remaining bytes. The CRC table is fixed data, avoiding shared initialization.
+The first three advance by 48, 32 and 16 bytes in parallel before being
+XORed with the fourth. The remaining full vectors feed the reflected
+reduction to a 32-bit CRC. A fixed table handles the final bytes.
 
 ## Allocation and streaming
 
-Returned pixels belong to the caller. Allocation uses the configurable
-`FFPNG_MALLOC`, `FFPNG_REALLOC`, and `FFPNG_FREE` macros.
+`ffpng_get_size()` shares the decoder's chunk parser and checked size
+calculations. IHDR alone cannot determine the output layout. For example,
+a later tRNS chunk can add an alpha channel, and the total size of split IDAT
+payloads affects workspace placement. The query skips IDAT CRCs and stops
+before allocation. Both decode functions check critical CRCs and calculate
+capacity independently of any earlier query.
 
-Raw buffers of at least 256 KiB use a grow-only thread-local scratch allocation.
-Concurrent decoding calls use independent scratch state. Workers can release
-retained scratch through `ffpng_free_thread_cache()`.
+`ffpng_decode()` allocates the destination. `ffpng_decode_into()` uses the
+caller's destination after checking its capacity. Internal allocations use
+the configured allocator. The library never retains the destination.
+
+For non-interlaced eight-bit images with unchanged channel count and at least
+256 KiB of filtered data, inflate can write directly into the destination.
+The required capacity is the packed pixel count in bytes plus one filter byte
+per row and one 32-byte pad for the entire stream. After reversing a row's
+filter, `memmove` shifts it left over the filter bytes. The next filter
+reads the previous row at its packed address. This avoids keeping an entire
+second image in thread-local storage.
+
+A single nonempty IDAT payload is consumed directly from the input. For split
+payloads, the parser totals their sizes before any allocation. The in-place
+path gathers the compressed bytes into thread-local scratch if they fit within
+the filtered size. Larger split payloads take the separate inflate path.
+
+With separate inflate storage, the destination needs exactly `pixel_size`
+bytes. When inflate finishes before output begins, split IDAT data can occupy
+the end of the destination until filtering starts. If the payload does not fit
+or output begins during inflate, a temporary allocation of the compressed
+size is released immediately after inflate. Filtered data below 256 KiB uses
+a per-call allocation. Larger streams reuse the same thread-local cache used
+for compressed bytes on the in-place path. Each thread retains at most one
+such buffer until `ffpng_free_thread_cache()`.
 
 For non-interlaced images whose raw stream exceeds 16 MiB, inflate, unfilter,
 and expansion are streamed in 128 KiB chunks. A row can be modified once it

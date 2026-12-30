@@ -6,6 +6,77 @@ Implementation details are in [TECHNICAL.md](TECHNICAL.md).
 
 ## Current image-png comparison
 
+All three machines ran the same executable on 2026-12-30 with boost and SMT
+enabled, the performance governor, glibc 2.44, and one thread under
+`SCHED_OTHER`. The two Ryzen processors used amd-pstate-epp and the Core i5
+used intel_pstate. The corpus was identical on all three machines.
+
+| CPU | Logical CPU | SMT sibling | Shared L3 | Linux | Microcode |
+|-----|------------:|------------:|----------:|-------|-----------|
+| Ryzen 9 9950X3D | 9 | 25 | 32 MiB | 7.3.4-arch1-1 | 0xb404023 |
+| Ryzen 9 7950X | 5 | 21 | 32 MiB | 7.3.10-arch1-1 | 0xa60120c |
+| Core i5-11500 | 3 | 9 | 12 MiB | 7.3.10-arch1-1 | 0x66 |
+
+| Setting | Value |
+|---------|-------|
+| Corpus | QOI benchmark suite, 2,848 PNGs in 13 categories |
+| C compiler | GCC 16.2.0 |
+| Rust compiler | 1.98.0-nightly (`c1b22f44c`, 2026-06-17) |
+| image-png | Unmodified 0.18.1, submodule commit `4ab5484` |
+| Rust configuration | `unstable` portable SIMD, `target-cpu=x86-64-v3`, release optimization, LTO, one codegen unit |
+| Timing budget | 50 ms per decoder per image, minimum 5 and maximum 2,000 iterations |
+| Correctness | 2,848 passed and zero failed for each decoder on each CPU |
+
+The [build script](build.sh) compiles the C decoder with
+`-std=c99 -O2 -march=x86-64-v3 -mbmi -mbmi2 -mpclmul`, function and loop
+alignment, loop unrolling, and its existing code-generation and linking flags.
+The Rust shim uses [its Cargo configuration](ext/shim/.cargo/config.toml).
+All three CPUs ran the same AVX2, BMI2 and PCLMULQDQ implementation.
+Disassembly of the executable and both C objects showed no AVX-512 instructions.
+
+Both decoders produce native-channel eight-bit output with `EXPAND | STRIP_16`
+semantics. The timer includes parsing, checksums, inflate, filtering, expansion
+and per-call output allocation. The image-png shim reads the header, queries
+`output_buffer_size()`, allocates a vector and calls `next_frame()`.
+ffpng uses `ffpng_decode()` and can reuse thread-local scratch across calls.
+Neither benchmark entry receives preallocated output. Final output destruction
+and conversion to canonical RGBA8 are outside the timed region.
+
+The harness loads each input once and checks each decoder against the
+image-png oracle before timing. For each image, image-png completes its
+iterations before ffpng starts. The timer is `CLOCK_MONOTONIC`. Per-image
+throughput uses the median decode time. Category and overall throughput are
+geometric means of per-image rates, giving each image equal weight in the
+overall result. Ratios are geometric means of per-image throughput ratios.
+The harness also records minimum times.
+
+### Throughput by category
+
+Throughput is in megapixels per second. Each ratio is ffpng throughput divided
+by image-png throughput on the same CPU.
+
+| Category | Images | 9950X3D ffpng | image-png | Ratio | 7950X ffpng | image-png | Ratio | i5-11500 ffpng | image-png | Ratio |
+|----------|-------:|--------------:|----------:|------:|------------:|----------:|------:|--------------:|----------:|------:|
+| **Overall** | **2848** | **700.8** | **394.5** | **1.776** | **655.8** | **398.3** | **1.646** | **469.6** | **297.7** | **1.578** |
+| photo_tecnick | 100 | 425.0 | 310.9 | 1.367 | 411.4 | 270.6 | 1.520 | 309.5 | 231.5 | 1.337 |
+| textures_photo | 20 | 274.2 | 199.7 | 1.373 | 267.2 | 195.1 | 1.370 | 202.6 | 151.3 | 1.339 |
+| photo_wikipedia | 49 | 298.7 | 210.1 | 1.422 | 300.3 | 208.2 | 1.442 | 223.1 | 161.9 | 1.379 |
+| textures_pk | 1002 | 792.8 | 533.8 | 1.485 | 696.3 | 481.0 | 1.447 | 520.2 | 370.8 | 1.403 |
+| photo_kodak | 24 | 304.5 | 196.9 | 1.546 | 293.7 | 194.0 | 1.514 | 221.6 | 152.6 | 1.453 |
+| textures_pk02 | 235 | 353.4 | 211.2 | 1.673 | 346.9 | 223.0 | 1.556 | 250.8 | 168.9 | 1.485 |
+| textures_pk01 | 113 | 438.1 | 256.0 | 1.712 | 429.9 | 270.2 | 1.591 | 289.6 | 199.1 | 1.455 |
+| textures_plants | 60 | 517.8 | 301.3 | 1.719 | 497.0 | 325.8 | 1.525 | 375.3 | 243.1 | 1.544 |
+| icon_64 | 213 | 518.0 | 295.3 | 1.754 | 472.1 | 297.0 | 1.590 | 341.7 | 224.6 | 1.521 |
+| pngimg | 187 | 787.4 | 374.6 | 2.102 | 758.9 | 413.8 | 1.834 | 542.2 | 301.1 | 1.801 |
+| screenshot_game | 618 | 830.9 | 392.6 | 2.117 | 789.9 | 432.4 | 1.827 | 569.2 | 311.4 | 1.828 |
+| screenshot_web | 14 | 1484.4 | 592.7 | 2.504 | 1366.7 | 559.7 | 2.442 | 927.8 | 497.0 | 1.867 |
+| icon_512 | 213 | 1527.5 | 529.5 | 2.885 | 1627.3 | 652.2 | 2.495 | 899.7 | 430.1 | 2.092 |
+
+Run `python3 chart.py` with Matplotlib installed to regenerate both README
+charts from this table.
+
+### Historical comparison with boost disabled
+
 Measured 2026-11-30 with boost disabled, the performance governor, and one
 thread pinned to logical CPU 9 under SCHED_OTHER. CPU 9 has 32 MiB of shared L3
 and SMT sibling 25 on both machines. Both used amd-pstate-epp and the identical
@@ -25,36 +96,6 @@ benchmark executable. The Ryzen 9 9950X3D ran Linux 7.3.4-arch1-1 with microcode
 | Ryzen 9 7950X | ffpng 474.6 MP/s, image-png 327.7 MP/s, ratio 1.448 |
 | Correctness | 2,848 passed and zero failed for each decoder on each CPU |
 
-The checked-in [build script](build.sh) compiles the C decoder with
-`-std=c99 -O2 -march=x86-64-v3 -mbmi -mbmi2 -mpclmul`, function and loop
-alignment, loop unrolling, and its existing code-generation and linking flags.
-The Rust shim uses [its Cargo configuration](ext/shim/.cargo/config.toml).
-Full disassembly of the benchmark executable, Rust static library, and C
-objects found no AVX-512 instructions.
-
-Both decoders return native-channel eight-bit output with `EXPAND | STRIP_16`
-semantics. Neither pays for conversion to four channels inside the timer.
-Decoding includes parsing, checksums, inflate, filtering, expansion, and
-per-call allocation. ffpng can reuse its thread-local scratch storage between
-calls. Final output destruction is outside the timed region.
-
-The harness loads each input once. It establishes the image-png oracle and
-checks each selected decoder's output as canonical RGBA8 before timing.
-Conversion and comparison are outside timing. For each image, it times the
-selected decoders sequentially in registration order: image-png, then ffpng.
-Each decoder completes its iterations before the next decoder starts.
-
-The timer is `CLOCK_MONOTONIC`. Per-image throughput uses the median decode
-time. Category and overall throughput are geometric means of those per-image
-values; the overall mean weights images equally, rather than weighting the 13
-categories equally. The reported ratio is the geometric mean of per-image
-throughput ratios. Minimum times are also recorded but do not form the tables.
-
-### Throughput by category
-
-Throughput is in megapixels per second. Each ratio is ffpng throughput divided by
-image-png throughput on the same CPU.
-
 | Category | Images | 9950X3D ffpng | image-png | Ratio | 7950X ffpng | image-png | Ratio |
 |----------|-------:|--------------:|----------:|------:|------------:|----------:|------:|
 | **Overall** | **2848** | **459.6** | **297.6** | **1.544** | **474.6** | **327.7** | **1.448** |
@@ -72,11 +113,125 @@ image-png throughput on the same CPU.
 | screenshot_web | 14 | 978.3 | 446.3 | 2.192 | 942.3 | 447.2 | 2.107 |
 | icon_512 | 213 | 970.9 | 395.1 | 2.458 | 1145.2 | 512.9 | 2.233 |
 
-The following command regenerates the README chart from the throughput and ratio columns using Python and Matplotlib.
+## Paired QOI and PNG benchmark
+
+The seven-image comparison in `ffqoi/pairs.c` measures a different workload.
+It checks each decoder against the same premultiplied 32-bit reference.
+Each timed call includes decode, conversion to PRGB32 when needed, and
+output release. The ffpng entry calls `ffpng_decode()`. The harness converts
+RGBA in place and allocates a separate PRGB32 destination for RGB. Blend2D
+0.21.3 decodes directly to its native 32-bit format.
+
+Each entry below is the mean elapsed time in milliseconds over five calls.
+The machines, compiler and boost settings match the [boost-enabled comparison](#current-image-png-comparison).
+
+| Image | 9950X3D ffpng | Blend2D | 7950X ffpng | Blend2D | i5-11500 ffpng | Blend2D |
+|-------|--------------:|--------:|------------:|--------:|--------------:|--------:|
+| dice | 0.9298 | 1.7975 | 0.9420 | 1.5356 | 1.3285 | 2.1565 |
+| edgecase | 0.0073 | 0.0336 | 0.0081 | 0.0296 | 0.0112 | 0.0344 |
+| kodim10 | 1.4913 | 1.9127 | 1.4986 | 1.7345 | 2.1194 | 2.4002 |
+| kodim23 | 1.3505 | 1.6471 | 1.3528 | 1.6449 | 1.8646 | 2.2511 |
+| qoi_logo | 0.0500 | 0.1258 | 0.0546 | 0.0718 | 0.0815 | 0.0982 |
+| testcard | 0.0372 | 0.0667 | 0.0412 | 0.0560 | 0.0629 | 0.0811 |
+| wikipedia_008 | 2.4566 | 3.3148 | 2.4891 | 3.2070 | 3.3740 | 4.4849 |
+
+The total is the sum of the seven means. Cycles per pixel are summed
+user-mode core cycles divided by all pixels across the five iterations.
+User cycles per elapsed nanosecond exclude kernel cycles but include time
+in the kernel in the denominator. This ratio can fall during page faults
+even at constant core frequency.
+
+| CPU | Decoder | Total ms | Cycles/pixel | User cycles/ns |
+|-----|---------|---------:|-------------:|---------------:|
+| 9950X3D | ffpng | 6.3227 | 14.828 | 5.711 |
+| 9950X3D | Blend2D-PNG | 8.8982 | 20.346 | 5.568 |
+| 7950X | ffpng | 6.3864 | 14.578 | 5.559 |
+| 7950X | Blend2D-PNG | 8.2794 | 18.459 | 5.430 |
+| i5-11500 | ffpng | 8.8422 | 16.651 | 4.586 |
+| i5-11500 | Blend2D-PNG | 11.5065 | 20.868 | 4.417 |
+
+### Allocation behavior on the Kodak images
+
+Both RGB images have 393,216 pixels. Previously ffpng allocated a 1,048,576-byte IDAT
+buffer before allocating 1,179,648 bytes for RGB. Its thread-local filtered
+buffer was already warm. The decoder released IDAT just before returning, while
+the RGB buffer remained live. The caller then needed 1,572,864 contiguous
+bytes for PRGB32. The freed IDAT block below RGB was too small for that request.
+Releasing both outputs let glibc trim the heap, so the next call had to
+grow it again.
+
+The in-place path reserves 1,180,448 bytes for `kodim10` and 1,180,192 bytes
+for `kodim23`. It reuses thread-local storage for the 593,333 and 557,466
+compressed bytes, respectively. The caller still allocates its PRGB32 buffer.
+On the 9950X3D the earlier layout caused 20 `brk` calls and 19,005,440
+bytes of cumulative heap growth per five-call Kodak batch. With the new
+layout, both batches completed with zero `brk` calls and zero minor faults.
+The diagnostic run counted system calls and read the process minor-fault
+counter at the benchmark's cycle-read boundaries. Traced timings are excluded.
+These counts depend on the surrounding heap layout.
+
+To reproduce the paired run with the two projects side by side, run these
+commands from the ffqoi directory. Use CPU 5 on the 7950X and 3 on the i5-11500.
 
 ```sh
-python3 chart.py
+PAIRS=1 ./build.sh
+chrt --other 0 taskset -c 9 ./build/pairs
 ```
+
+The harness reports a MagicQOI mismatch on `edgecase.qoi`, skips only that
+timing and exits nonzero after completing the other measurements. All PNG
+entries passed on all three machines.
+
+## Literal and length fusion
+
+The [mixed-block inflater](TECHNICAL.md#huffman-decoding) can decode a literal
+and a match length together when their Huffman codes fit in 12 bits. Across
+the corpus, 43.0 million of 153.2 million fast-path matches qualified. A
+single lookup then supplies the literal, the length base and the bit counts
+needed to start decoding the distance.
+
+The [full PNG comparison](#current-image-png-comparison) used two builds
+that differed only in fusion and the associated changes to Huffman table
+construction, including skipping empty code-length groups. Both passed
+all 2,848 images. Changes below use unrounded geometric means.
+
+| CPU | Before (MP/s) | Fused (MP/s) | Change | Categories with lower throughput |
+|-----|--------------:|-------------:|-------:|----------------------------------|
+| 9950X3D | 685.9 | 700.8 | +2.17% | screenshot_web −1.97%, icon_64 −0.02% |
+| 7950X | 647.6 | 655.8 | +1.27% | screenshot_web −2.25%, icon_512 −0.46%, textures_pk01 −0.38% |
+| i5-11500 | 452.2 | 469.6 | +3.87% | photo_tecnick −0.25%, screenshot_web −0.15%, icon_64 −0.07% |
+
+Kodak gained 9.69%, 8.67% and 10.96% respectively. Game screenshots gained
+on all three CPUs, though individual files slowed down. In separate runs
+on the 7950X, `TowerFall_Flight.png` went from 436 to 462 µs in both build
+orders.
+
+An isolated comparison on the 9950X3D used the concatenated IDAT data from
+all 2,848 images. Each inflater decoded into preallocated storage with three
+warm-ups and 16 measured calls per stream. All output bytes matched. This
+test excludes PNG parsing, filtering and pixel conversion. The two ffpng
+variants used the standard GCC build flags. The third used libdeflate 1.27
+built with GCC 16.2.0 at `-O2` and the [ldpng wrapper](ldpng.c).
+
+| Inflater | Sum of mean times (ms) | Cycles/output byte | Cycles/pixel | User cycles/ns |
+|----------|-----------------------:|-------------------:|-------------:|---------------:|
+| ffpng before fusion | 1,978.50 | 2.496 | 5.634 | 5.704 |
+| ffpng with fusion | 1,852.35 | 2.391 | 5.399 | 5.696 |
+| libdeflate 1.27 | 1,927.09 | 2.619 | 5.914 | 5.705 |
+
+Cycles per byte and per pixel are geometric means of per-image user-mode
+counts normalized by output size. User cycles per nanosecond use summed
+counts and elapsed times. The isolated run used logical CPU 9 with boost
+enabled. Across all output bytes, branch misses per 1,000 bytes fell from
+31.65 to 27.38 even as instructions per byte rose from 6.53 to 6.61.
+On `kodim16.png`, roughly 52,800 fewer branch misses per decode accompanied
+a drop from 1.040 to 0.799 ms.
+
+The extra store and output-position update also execute on matches without
+a leading literal. Only 3% of fast-path matches qualified on web screenshots.
+On `TowerFall_Flight.png` the share was 0.6%. Selecting a separate loop by
+compression ratio recovered time on these game screenshots but reduced the
+gain on the larger texture and game samples.
 
 ## Dynamic Huffman table setup
 
@@ -192,7 +347,8 @@ python3 analyze.py results.csv
 ```
 
 The corpus archive expands into `images/<category>/*.png`; the harness scans
-that layout. The published run used boost off and explicit CPU affinity.
+that layout. The current comparison uses boost and explicit CPU affinity.
+Use logical CPU 9 on the 9950X3D, 5 on the 7950X and 3 on the i5-11500.
 Record the CPU model, boost state, compiler, and build configuration with any
 new result.
 

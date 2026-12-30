@@ -1,32 +1,53 @@
 # ffpng
 
-ffpng is a single-header C99 PNG decoder for x86-64, distributed as **[ffpng.h](ffpng.h)**.
-On the 2,848-image QOI corpus with CPU boost disabled, ffpng leads image-rs/image-png
-0.18.1 in all 13 categories on both CPUs. Overall throughput is the geometric mean
-of per-image median decode rates, in megapixels per second (MP/s).
+**[ffpng.h](ffpng.h)** is a single-header C99 PNG decoder for x86-64 with AVX2.
+On the 2,848 PNGs in the QOI benchmark suite, ffpng delivers **57.8% to 77.6%
+higher throughput** than image-rs/image-png 0.18.1 with portable SIMD enabled.
+It leads in all 13 categories on all three CPUs.
 
 | CPU | ffpng MP/s | image-png MP/s | ffpng advantage |
 |-----|-----------:|---------------:|----------------:|
-| Ryzen 9 9950X3D | **459.6** | 297.6 | **+54.4%** |
-| Ryzen 9 7950X | **474.6** | 327.7 | **+44.8%** |
+| Ryzen 9 9950X3D | **700.8** | 394.5 | **+77.6%** |
+| Ryzen 9 7950X | **655.8** | 398.3 | **+64.6%** |
+| Core i5-11500 | **469.6** | 297.7 | **+57.8%** |
+
+Throughput is the geometric mean of per-image median decode rates in
+megapixels per second. With CPU boost enabled, ffpng was faster on all
+2,848 files on the 9950X3D and i5-11500 and on 2,838 files on the 7950X.
 
 ## ffpng vs image-png
 
-![Throughput in MP/s for ffpng and image-png, with ffpng's percentage advantage by category on each Ryzen CPU](charts/throughput-advantage.png)
+<picture>
+	<source media="(prefers-color-scheme: dark)" srcset="charts/throughput-advantage.png">
+	<source media="(prefers-color-scheme: light)" srcset="charts/throughput-advantage-light.png">
+	<img src="charts/throughput-advantage-light.png" alt="Throughput and percentage advantage over image-png by category on the 9950X3D, 7950X and i5-11500">
+</picture>
 
-Both machines ran the same x86-64-v3 executable on 2026-11-30 with image-png's
-portable SIMD enabled. [Throughput in MP/s, ratios, and image counts](BENCHMARKS.md#throughput-by-category)
+All three machines ran the same x86-64-v3 executable on 2026-12-30.
+The [category results](BENCHMARKS.md#throughput-by-category)
+give throughput, ratios and image counts for each CPU.
 
 Both decoders passed all 2,848 images on each CPU, with ffpng's output
 matching the image-png oracle byte for byte after conversion to canonical RGBA8.
+On the 9950X3D, caller-allocated output also matched the native pixels from
+`ffpng_decode()` on every image.
 A separate [one-pixel RGB regression](BENCHMARKS.md#rgb-average-row-boundary-regression)
 also matches the oracle.
 
+Fuzzing campaigns ran the decoder and inflater 599,279,865 times
+under ASan and UBSan with no sanitizer findings. Differential testing against
+stb_image led to a fix for a `tRNS` bug that left matching grayscale and RGB
+pixels opaque.
+
 The comparison times native-channel decoding and output allocation, excluding
 file I/O, correctness checks, and final output destruction. Each decoder gets
-50 ms per image, with 5 to 2,000 iterations. GCC 16.2.1 builds ffpng; Rust
-1.98.0-nightly builds image-png. See [BENCHMARKS.md](BENCHMARKS.md) for the
-exact versions, flags, output conventions, and setup cycles per dynamic block.
+50 ms per image, with 5 to 2,000 iterations. GCC 16.2.0 builds ffpng and Rust
+1.98.0-nightly builds image-png. The separate [seven-image comparison](BENCHMARKS.md#paired-qoi-and-png-benchmark)
+includes conversion to PRGB32 and output release. In that test ffpng used
+14.83, 14.58 and 16.65 user cycles per pixel on the 9950X3D, 7950X and
+i5-11500, respectively. Effective rates were 5.71, 5.56 and 4.59 user
+cycles per elapsed nanosecond. The full-corpus benchmark measures elapsed
+time only.
 
 The project began as a comparison against image-png, which image-rs described
 as the "fastest PNG decoder in the world." Its June 2026 benchmark reported a
@@ -35,7 +56,8 @@ portable SIMD disabled. [image-rs benchmark](https://blog.image-rs.org/2026/06/1
 
 ## Use ffpng
 
-Copy `ffpng.h` into your project. In exactly one C translation unit:
+Copy `ffpng.h` into your project. Define `FFPNG_IMPLEMENTATION` in exactly
+one C translation unit.
 
 ```c
 #define FFPNG_IMPLEMENTATION
@@ -43,40 +65,93 @@ Copy `ffpng.h` into your project. In exactly one C translation unit:
 ```
 
 Other translation units include the header normally for declarations. Public names
-use `ffpng_*`; implementation functions, globals, and struct tags use `ffpng__*`.
+use `ffpng_*`. Implementation functions, globals, and struct tags use `ffpng__*`.
 All header macros use `FFPNG_*`.
 The implementation needs a C99 compiler targeting x86-64 with AVX2, BMI2, and
 PCLMULQDQ, plus libc and `<immintrin.h>`. For example, compile with
 `-O2 -std=c99 -march=x86-64-v3 -mpclmul`. GCC and Clang are supported.
 
-The API decodes a complete PNG held in memory:
+### Decoder-allocated output
 
 ```c
 int ffpng_decode(uint8_t *data, size_t len, struct ffpng_image *out);
 void ffpng_free(struct ffpng_image *img);
+```
+
+Pass a complete PNG in memory. On success, `ffpng_decode()` returns zero and
+sets `pixels`, `width`, `height`, and `channels` in the image. Release it with
+`ffpng_free()`. Each returned image remains valid across subsequent decodes
+and calls to `ffpng_free_thread_cache()`.
+
+### Caller-allocated output
+
+```c
+int ffpng_get_size(uint8_t *data, size_t len, struct ffpng_info *info);
+int ffpng_decode_into(uint8_t *data, size_t len, uint8_t *pixels, size_t capacity);
+```
+
+Both calls return zero on success. `ffpng_get_size()` scans the complete PNG
+through IEND without allocating or inflating. It skips IDAT checksums, so
+check the return value of the decode as well. The query fills in `width`,
+`height`, `channels`, and two byte counts in `struct ffpng_info`.
+
+| Field | Meaning |
+|-------|---------|
+| `pixel_size` | Packed output bytes, equal to `width * height * channels` |
+| `buffer_size` | Minimum writable capacity to pass to `ffpng_decode_into()` |
+
+The caller can allocate once and reuse the storage for any PNG that fits.
+
+```c
+struct ffpng_info info;
+
+if(ffpng_get_size(data, len, &info) == 0) {
+	uint8_t *pixels = malloc(info.buffer_size);
+
+	if(pixels) {
+		if(ffpng_decode_into(data, len, pixels, info.buffer_size) == 0) {
+			consume_pixels(pixels, info.pixel_size, info.width, info.height, info.channels);
+
+		}
+
+		free(pixels);
+
+	}
+}
+```
+
+Use a buffer disjoint from the input. It stays yours on success and failure.
+An undersized buffer is left untouched. Other errors may leave partial data.
+You can skip the query if you already have enough space. Decoding can still
+allocate scratch storage.
+
+When ffpng inflates directly into the destination, it needs one filter byte
+per row plus 32 bytes for full-width AVX2 match stores at the end of the
+stream. For the 512 × 768 RGB image `kodim10.png`, allocate **1,180,448 bytes**
+and consume **1,179,648 bytes**. The rows are packed with no gaps after
+decoding. On paths with separate inflate storage the two sizes are equal.
+
+### Pixel format and scratch storage
+
+Both decode functions produce eight-bit samples with one channel for grayscale, two
+for grayscale with alpha, three for RGB, and four for RGBA. This matches
+image-png's `EXPAND | STRIP_16`. Palettes and low-bit-depth grayscale are
+expanded, transparency keys become alpha, and 16-bit samples retain their
+high byte. All PNG color types and legal bit depths are supported, including
+Adam7 interlacing.
+
+```c
 void ffpng_free_thread_cache(void);
 ```
 
-`ffpng_decode()` returns zero on success. The returned `struct ffpng_image` contains
-`pixels`, `width`, `height`, and `channels`. The pixel allocation contains
-`width * height * channels` bytes and belongs to the caller; release it with
-`ffpng_free()`.
-
-Output uses eight-bit samples and native channels: 1 for grayscale, 2 for
-grayscale with alpha, 3 for RGB, and 4 for RGBA. This matches image-png's
-`EXPAND | STRIP_16`: palettes and low-bit-depth grayscale are expanded,
-transparency keys become alpha, and 16-bit samples retain their high byte.
-
-All PNG color types and legal bit depths are supported, including Adam7
-interlacing. ffpng decodes images; it has no encoder.
-
-Concurrent calls are safe. Large scratch allocations are retained per thread;
-call `ffpng_free_thread_cache()` before terminating short-lived worker threads.
-Stable worker pools can retain that storage between calls.
+Concurrent calls are safe with independent destinations. A thread can reuse
+its scratch allocation across calls. Call `ffpng_free_thread_cache()`
+before terminating short-lived worker threads. Stable worker pools can retain
+that storage between calls.
 
 ## Custom allocation
 
-Define all three macros before the implementation:
+Define all three macros before including the implementation.
 
 ```c
 #define FFPNG_MALLOC(size) my_alloc(size)
@@ -88,12 +163,17 @@ Define all three macros before the implementation:
 
 ## Why it is fast
 
-Inflate uses separate paths for small and large streams. Large streams use
-paired literals in mixed blocks and up to three literals per lookup in
-literal-only blocks. Shifted bit windows shorten the dependent lookup chain.
-Both inflaters use a 128-byte lookup table for the dynamic header's code-length
-alphabet. Match copies select their width by distance. Long matches at distances
-two through seven use repeating AVX2 patterns.
+When the inflated data spans at least 4 KiB, one Huffman lookup can decode
+a literal and the length of the following match. Storing the length base
+minus three frees a byte for the literal, keeping the table at 16 KiB.
+Literal-only blocks can return three bytes per lookup. Smaller streams use
+compact tables to reduce setup cost.
+
+On the 9950X3D, [isolated inflate](BENCHMARKS.md#literal-and-length-fusion)
+fell from 2.496 to 2.391 cycles per output byte. In the same test,
+libdeflate 1.27 used 2.619 cycles per byte. The fused loop avoided about
+52,800 branch misses per decode of `kodim16.png`. On images with few
+eligible pairs, the extra work per match can cost more than it saves.
 
 SIMD filters process channels in parallel. Sub computes four pixels' prefix sums
 before adding the preceding group's carry. RGB/RGBA Average carries the
@@ -101,9 +181,12 @@ complemented left pixel, reducing the recurrence to a rounded average and a
 byte subtraction. RGB/RGBA Paeth adds the residual to the predictor candidates
 before selection, so the final blend feeds the next pixel directly. Zero
 residuals can copy the row above when the left and upper-left pixels match.
-CRC-32 folds four independent accumulators with PCLMULQDQ.
+CRC-32 uses four independent PCLMULQDQ accumulators and combines them with
+parallel 48-, 32- and 16-byte folds.
 
-Large non-interlaced images stream inflate, filtering, and expansion in chunks.
+A single IDAT payload is read directly from the PNG. Large eight-bit images
+that need no conversion can reuse the output for inflate and compact each
+row in place. Non-interlaced streams above 16 MiB process rows in chunks.
 The [technical notes](TECHNICAL.md) explain the algorithms, dependency chains,
 buffer reuse, and remaining bottlenecks.
 
