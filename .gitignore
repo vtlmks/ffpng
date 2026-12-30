@@ -1,7 +1,11 @@
 # Build artifacts
 /bench
+/build/
 *.o
 /ext/shim/target/
+
+# Fuzzer worker logs
+/fuzz-*.log
 
 # Benchmark corpus: third-party QOI test images, redistribution rights unclear.
 # Not vendored here. See README.md for how to obtain and where to place them.
